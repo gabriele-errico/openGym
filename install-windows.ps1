@@ -70,6 +70,9 @@ if (Test-Path (Join-Path $Dir '.git')) {
 }
 Set-Location $Dir
 if (-not (Test-Path '.env')) { Copy-Item '.env.example' '.env' }
+# Keep a copy of this script next to openGym for the desktop shortcut
+$Self = Join-Path $Dir 'install-windows.ps1'
+if ($PSCommandPath -and ($PSCommandPath -ne $Self)) { Copy-Item $PSCommandPath $Self -Force }
 
 # 5. Start it (the first run downloads ~140 MB of exercise media)
 Say 'Starting openGym (the first time takes a few minutes)...'
