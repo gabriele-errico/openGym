@@ -13,6 +13,7 @@ $Repo     = 'https://github.com/DuarteSantos8/openNutrition'
 $Dir      = Join-Path $env:USERPROFILE 'openNutrition'
 $Url      = 'http://localhost:3000'
 $GymUrl   = 'http://localhost:8080'
+$ScriptUrl = 'https://raw.githubusercontent.com/gabriele-errico/openGym/main/install-opennutrition-windows.ps1'
 
 function Say($msg) { Write-Host "`n==> $msg" -ForegroundColor Cyan }
 function Fail($msg) { Write-Host "`n$msg" -ForegroundColor Red; Read-Host 'Press Enter to close'; exit 1 }
@@ -96,6 +97,10 @@ if (-not (Test-Path $EnvFile)) {
 # Keep a copy of this script next to openNutrition for the desktop shortcut
 $Self = Join-Path $Dir 'install-opennutrition-windows.ps1'
 if ($PSCommandPath -and ($PSCommandPath -ne $Self)) { Copy-Item $PSCommandPath $Self -Force }
+elseif (-not $PSCommandPath) {
+  # Run through `irm | iex`: there is no file to copy, so fetch it
+  try { Invoke-WebRequest $ScriptUrl -UseBasicParsing -OutFile $Self } catch { Write-Host 'Could not save a copy of this script; the desktop shortcut will not work.' -ForegroundColor Yellow }
+}
 
 # 5. Start it (prebuilt images: PostgreSQL + app)
 Say 'Starting openNutrition (the first time takes a few minutes)...'
