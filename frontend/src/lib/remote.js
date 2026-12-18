@@ -7,7 +7,9 @@
 // browser tab (Settings → "Pair the mobile app") for a bearer token — see api/server.js's
 // /api/pair/create + /api/pair/redeem.
 import { pairRedeem, setRemoteAuth } from './api.js'
+import { phoneSignIn } from './oidc-app.js'
 import { loadRemoteFile, saveRemoteFile } from './mobile.js'
+import { clearCfAccess } from './cf-access.js'
 
 // Accepts what someone actually types: bare host, no scheme, trailing slash, stray whitespace.
 // Defaults to https:// (self-hosting docs already push for HTTPS; the one exception, localhost,
@@ -19,7 +21,7 @@ export function normalizeServerUrl(raw) {
   try {
     const u = new URL(withScheme)
     if (!u.hostname) return null
-    return u.origin
+    return u.origin + u.pathname.replace(/\/+$/, '')
   } catch (e) { return null }
 }
 
@@ -31,9 +33,11 @@ export async function chooseLocal() {
   await saveRemoteFile({ mode: 'local' })
 }
 
+// The server's Cloudflare Access token goes with it (lib/cf-access.js).
 export async function forgetRemote() {
   await saveRemoteFile({ mode: 'local' })
   setRemoteAuth('', null)
+  await clearCfAccess()
 }
 
 // The server renewed the token (GET /api/me hands one out once the old is past half its life):
@@ -51,6 +55,16 @@ export async function connect(rawUrl, code) {
   const base = normalizeServerUrl(rawUrl)
   if (!base) throw new Error('Enter a valid server address')
   const { token, user } = await pairRedeem(base, String(code || '').trim())
+  setRemoteAuth(base, token)
+  await saveRemoteFile({ mode: 'remote', base, token, user })
+  return user
+}
+
+// The same, through the server's identity provider instead of a pairing code (lib/oidc-app.js).
+export async function connectWithProvider(rawUrl, label, signIn = phoneSignIn) {
+  const base = normalizeServerUrl(rawUrl)
+  if (!base) throw new Error('Enter a valid server address')
+  const { token, user } = await signIn(base, label)
   setRemoteAuth(base, token)
   await saveRemoteFile({ mode: 'remote', base, token, user })
   return user

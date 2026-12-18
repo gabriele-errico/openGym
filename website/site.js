@@ -1,17 +1,19 @@
 // Behaviour for the openGym site: the header's navigation sheet, the contents
 // drawer and its scrollspy, the scroll reveals, the demo frame, and the two things
 // that come from the GitHub API (repo counts, release timeline).
-// Every one of them fails soft — the page is complete without any of this running.
+// Every one of them fails soft: the page is complete without any of this running.
 
 const GH_REPO = 'https://api.github.com/repos/DuarteSantos8/openGym'
 
 // Discord publishes an invite's guild counts to anyone who asks for the invite with
-// ?with_counts=1 — no bot token, no widget to enable, and the API reflects the caller's
+// ?with_counts=1. No bot token, no widget to enable, and the API reflects the caller's
 // Origin, so the browser is allowed to read it. The code is the permanent invite in the
 // nav; if that invite is ever revoked this returns 404 and the count simply stays blank.
 const DC_INVITE = 'https://discord.com/api/v10/invites/e62jY6fwVb?with_counts=1'
 // The two network lookups below are decoration; they wait until the page is idle so they
 // never compete with the stylesheet, the hero image or the demo frame.
+// 20358 -> "20.4k", 2141 -> "2.1k", 950 -> "950": for the counts in the header's pills.
+const compact = n => (n >= 1000 ? (Math.round(n / 100) / 10).toFixed(n >= 100000 ? 0 : 1).replace(/\.0$/, '') + 'k' : String(n))
 const whenIdle = (fn) => ('requestIdleCallback' in window ? requestIdleCallback(fn, { timeout: 2500 }) : setTimeout(fn, 1200))
 
 /* ------------------------------------------------------- one panel controller
@@ -21,7 +23,7 @@ const whenIdle = (fn) => ('requestIdleCallback' in window ? requestIdleCallback(
    way the two of them can stay indistinguishable to a reader.
 
    Both are CLOSED in CSS, so a panel is shut on first paint whatever this script
-   does — and nothing is read back from storage to reopen one. */
+   does, and nothing is read back from storage to reopen one. */
 const FOCUSABLE = 'a[href],button:not([disabled]),input,select,textarea,[tabindex]:not([tabindex="-1"])'
 
 function panel({ opener, panelEl, flag, closeBtn }) {
@@ -34,12 +36,19 @@ function panel({ opener, panelEl, flag, closeBtn }) {
   const set = open => {
     if (open === isOpen()) return
     if (open) lastFocus = document.activeElement
+    // The panels hang from the bar's real bottom edge: on the home page the App Store
+    // bar sits above it at the top of the page, and a notch can add a safe area.
+    if (open) {
+      const navEl = document.querySelector('nav')
+      if (navEl) document.documentElement.style.setProperty('--nav-b', Math.max(0, Math.round(navEl.getBoundingClientRect().bottom)) + 'px')
+    }
     body.classList.toggle(flag, open)
     opener.setAttribute('aria-expanded', String(open))
     panelEl.setAttribute('aria-hidden', String(!open))
     // The panel scrolls on its own; letting the page scroll behind it is the classic
     // menu bug where the reader loses their place on close.
     body.style.overflow = open ? 'hidden' : ''
+    document.documentElement.style.overflow = open ? 'hidden' : ''
     if (open) {
       // The close button first: it is the answer to "how do I get out of this".
       const first = panelEl.querySelector(closeBtn) || panelEl.querySelector(FOCUSABLE)
@@ -51,10 +60,10 @@ function panel({ opener, panelEl, flag, closeBtn }) {
 
   opener.addEventListener('click', e => { e.stopPropagation(); set(!isOpen()) })
   panelEl.querySelector(closeBtn)?.addEventListener('click', () => set(false))
-  // Tapping a link inside navigates, so the panel has to get out of the way —
+  // Tapping a link inside navigates, so the panel has to get out of the way,
   // in-page anchors especially, which do not reload anything.
   panelEl.addEventListener('click', e => { if (e.target.closest('a')) set(false) })
-  // The scrim is body::after, so it has no element of its own to listen on — a click
+  // The scrim is body::after, so it has no element of its own to listen on. A click
   // that lands outside both the panel and its opener is a click on the scrim.
   document.addEventListener('click', e => {
     if (!isOpen()) return
@@ -160,6 +169,37 @@ function panel({ opener, panelEl, flag, closeBtn }) {
   spy()
 })()
 
+/* ------------------------------------------------------- reference contents
+   The contents column of the reference pages (ref.css): the same "last heading past a third
+   of the screen" rule as the drawer above. Its chapter opens to show its sections; on long
+   pages (many sections) only the chapter being read shows them, so the column stays short. */
+;(() => {
+  const toc = document.querySelector('.ref-toc')
+  if (!toc) return
+  const links = [...toc.querySelectorAll('.ref-toc-a[href^="#"]')]
+  const pairs = links.map(a => [document.getElementById(a.getAttribute('href').slice(1)), a]).filter(([t]) => t)
+  if (!pairs.length) return
+  if (toc.querySelectorAll('.ref-toc-sub').length > 24) toc.classList.add('is-collapsing')
+  let lit = null, raf = 0
+  const spy = () => {
+    raf = 0
+    const y = scrollY + innerHeight * .33
+    let cur = pairs[0][1]
+    for (const [t, a] of pairs) if (t.getBoundingClientRect().top + scrollY <= y) cur = a
+    if (cur === lit) return
+    lit?.classList.remove('is-on')
+    toc.querySelectorAll('.ref-toc-group.is-open').forEach(g => g.classList.remove('is-open'))
+    ;(lit = cur).classList.add('is-on')
+    cur.closest('.ref-toc-group')?.classList.add('is-open')
+    // keep the lit entry in view inside the column
+    const r = cur.getBoundingClientRect(), b = toc.getBoundingClientRect()
+    if (r.top < b.top || r.bottom > b.bottom) toc.scrollTop += r.top - b.top - b.height / 3
+  }
+  addEventListener('scroll', () => { if (!raf) raf = requestAnimationFrame(spy) }, { passive: true })
+  addEventListener('resize', spy)
+  spy()
+})()
+
 /* ------------------------------------------------------------ chapter groups
    Where a rail has chapters with subchapters (.side-group / .side-subs), the group
    being read unfolds and the others stay closed, so a long contents list is never
@@ -222,7 +262,7 @@ function panel({ opener, panelEl, flag, closeBtn }) {
 
   const mount = () => {
     if (slot.dataset.mounted) return
-    if (!slot.offsetParent) return                 // frame hidden — phone layout
+    if (!slot.offsetParent) return                 // frame hidden: phone layout
     slot.dataset.mounted = '1'
     const f = document.createElement('iframe')
     f.src = slot.dataset.demo
@@ -242,7 +282,7 @@ function panel({ opener, panelEl, flag, closeBtn }) {
 })()
 
 /* ------------------------------------------------------- repo counts (nav + specs)
-   Back on api.github.com since 2026-09-11 — GitHub is the home of the project again and
+   Back on api.github.com since 2026-09-11. GitHub is the home of the project again and
    GitLab only mirrors it. Unauthenticated, 60 requests an hour per IP, which the
    sessionStorage cache keeps us well under.
 
@@ -258,17 +298,19 @@ function panel({ opener, panelEl, flag, closeBtn }) {
       const r = await fetch(GH_REPO)
       if (!r.ok) return
       const j = await r.json()
-      // open_issues_count counts open pull requests too — GitHub's own repo header does the
+      // open_issues_count counts open pull requests too. GitHub's own repo header does the
       // same, so the number matches what a visitor sees over there.
       d = { stars_count: j.stargazers_count, forks_count: j.forks_count, open_issues_count: j.open_issues_count }
       sessionStorage.setItem('repo_meta_gh2', JSON.stringify(d))
     }
     set('stars', '★ ' + d.stars_count)
+    // The bar has room for the short form; the sheet and the page keep the exact number.
+    document.querySelectorAll('.nav-quick [data-gh="stars"]').forEach(el => { el.textContent = compact(d.stars_count); el.parentElement.title = d.stars_count.toLocaleString('en-US') + ' stars on GitHub' })
     set('stars-n', d.stars_count)
     set('forks-n', d.forks_count)
     // Leave the placeholder standing rather than writing an empty box.
     if (d.open_issues_count !== '' && d.open_issues_count != null) set('issues-n', d.open_issues_count)
-  } catch (e) { /* offline / rate-limited — leave placeholders */ }
+  } catch (e) { /* offline / rate-limited, leave placeholders */ }
 })
 
 /* --------------------------------------------------- Discord members (nav + specs)
@@ -292,8 +334,9 @@ function panel({ opener, panelEl, flag, closeBtn }) {
     // Grouped like the other four-figure numbers on the page (1,324 exercises).
     const fmt = n.toLocaleString('en-US')
     set('members', fmt)
+    document.querySelectorAll('.nav-quick [data-dc="members"]').forEach(el => { el.textContent = compact(n); el.parentElement.title = fmt + ' people on Discord' })
     set('members-n', fmt)
-  } catch (e) { /* offline / blocked — the link keeps its plain label */ }
+  } catch (e) { /* offline / blocked, the link keeps its plain label */ }
 })
 
 /* -------------------------------------------------------------- about timeline
@@ -333,7 +376,7 @@ function panel({ opener, panelEl, flag, closeBtn }) {
       const li = document.createElement('li')
       const title = x.name && x.name !== x.tag ? x.name : x.tag
       li.innerHTML = '<b></b><span class="when"></span><p></p>'
-      li.querySelector('b').textContent = title.startsWith(x.tag) ? title : x.tag + ' — ' + title
+      li.querySelector('b').textContent = title.startsWith(x.tag) ? title : x.tag + ': ' + title
       li.querySelector('.when').textContent = fmt(x.at)
       const p = li.querySelector('p')
       p.textContent = blurb(x.body) + ' '
@@ -369,7 +412,7 @@ function panel({ opener, panelEl, flag, closeBtn }) {
   }
 })()
 
-/* The hero intro is armed in the inline <head> script, before the first paint — a deferred
+/* The hero intro is armed in the inline <head> script, before the first paint. A deferred
    script would arm it too late and the hero would flash. All this does is take the class off
    once the last element has landed, so nothing stays mid-animation. */
 ;(() => {

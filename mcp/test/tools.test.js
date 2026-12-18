@@ -3,11 +3,12 @@
 // tests in frontend/src/lib/*.test.js; here we pin JSON shape + the user-facing edge cases
 // (rest-day override, missing routine, zero-workout history, no synced state, superset links).
 import { describe, beforeAll, afterAll, beforeEach, test, expect, vi } from 'vitest'
+import { z } from 'zod'
 import { buildDemoState } from '../../frontend/src/lib/demoSeed.js'
-import { EXDB } from '../../frontend/src/lib/exercises.js'
+import { EXDB, exOr } from '../../frontend/src/lib/exercises.ts'
 import { _seedStateForTests } from '../src/state.js'
 import { TOOLS } from '../src/tools.js'
-import { bestSetOf } from '../../frontend/src/lib/onerm.js'
+import { bestSetOf } from '../../frontend/src/lib/onerm.ts'
 
 // Re-stated here so the assertions stand alone without reaching into lib internals to learn
 // the demo state's exact values.
@@ -39,8 +40,10 @@ function freshState() {
 
 // Pin "today" before building state so dayPlan/week alignment matches the assertions below.
 // `toFake: ['Date']` only — keeps fs.watch and the rest of the event loop real.
+// Local noon, not UTC noon: the demo seed's evening check reads local hours, and UTC noon is
+// already evening east of UTC+6 (#732).
 beforeAll(() => {
-  vi.useFakeTimers({ now: new Date(FAKE_TODAY_ISO + 'T12:00:00Z'), toFake: ['Date'] })
+  vi.useFakeTimers({ now: new Date(FAKE_TODAY_ISO + 'T12:00:00'), toFake: ['Date'] })
   S = freshState()
   _seedStateForTests(S)
 })
@@ -135,6 +138,23 @@ describe('get_routine', () => {
     expect(r.exercises[0].summary).toBe('3 × 8–12 · 40 kg')
   })
 
+  test('reports pyramid sets as the per-set targets, not as sets × reps', () => {
+    const cfg = S.routines[0].ex[0]
+    Object.assign(cfg, { mode: 'reps', sets: 5, reps: 12, weight: 0, pyramid: [12, 8, 6, 'max', 12] })
+    delete cfg.repsMin
+    const r = call('get_routine', { routine_id: S.routines[0].id })
+    expect(r.exercises[0]).toMatchObject({ pyramid: [12, 8, 6, 'max', 12], policy: 'off', summary: '12 · 8 · 6 · Max · 12' })
+  })
+
+  test('reports a pyramid\'s planned weight per set, and leaves it out when none is planned (#445)', () => {
+    const cfg = S.routines[0].ex[0]
+    Object.assign(cfg, { mode: 'reps', sets: 3, reps: 12, weight: 0, pyramid: [12, 8, 6], pyramidWeight: [40, 0, 60] })
+    delete cfg.repsMin
+    expect(call('get_routine', { routine_id: S.routines[0].id }).exercises[0].pyramid_weight).toEqual([40, 0, 60])
+    delete cfg.pyramidWeight
+    expect(call('get_routine', { routine_id: S.routines[0].id }).exercises[0].pyramid_weight).toBeUndefined()
+  })
+
   test('reports an exercise\'s own rest, and leaves it out when it inherits the timer', () => {
     S.routines[0].ex[0].restSec = 180
     delete S.routines[0].ex[1]?.restSec
@@ -167,6 +187,16 @@ describe('get_routine', () => {
     expect(r.exercises[0].policy_override).toBeNull()
   })
 
+  test('a routine with no prog reports the profile’s default rule when there is one', () => {
+    delete S.routines[0].prog
+    delete S.routines[0].ex[0].prog
+    S.progDefault = 'off'
+    const r = call('get_routine', { routine_id: S.routines[0].id })
+    expect(r.policy).toBe('off')
+    expect(r.exercises[0].policy).toBe('off')
+    expect(call('list_routines').routines[0].policy).toBe('off')
+  })
+
   test('a policy the mode cannot run is clamped, not echoed back raw', () => {
     S.routines[0].prog = 'greyskull'                       // reps-only policy
     S.customEx = [{ id: 'cx-plank', n: 'Plank', bp: 'waist' }]
@@ -175,6 +205,14 @@ describe('get_routine', () => {
     const view = call('get_routine', { routine_id: S.routines[0].id }).exercises.at(-1)
     expect(view.mode).toBe('time')
     expect(view.policy).toBe('off')      // POLICIES_FOR.time excludes greyskull
+  })
+
+  test('reports the effective cardio speed when a legacy slot stores zero', () => {
+    const push = S.routines.find(r => r.name === 'Push Day')
+    push.ex.push({ id: 'synth-treadmill-zero', sets: 1, min: 20, speed: 0, mode: 'cardio' })
+    const c = call('get_routine', { routine_id: push.id }).exercises.at(-1)
+    expect(c.speed).toBe(8)
+    expect(c.summary).toContain('8 km/h')
   })
 
   test('throws ENOENT on a bogus routine id', () => {
@@ -197,7 +235,7 @@ describe('get_routine', () => {
     // returns a placeholder named "Unknown exercise" — that's fine, we test the cfg fields.
     const push = S.routines.find(r => r.name === 'Push Day')
     push.ex.push({ id: 'synth-plank', sets: 3, sec: 60, weight: 0, mode: 'time' })
-    push.ex.push({ id: 'synth-treadmill', sets: 1, min: 20, speed: 8, mode: 'cardio' })
+    push.ex.push({ id: 'synth-treadmill', sets: 1, min: 20, speed: 8, incline: 7, mode: 'cardio' })
     const r = call('get_routine', { routine_id: push.id })
     const t = r.exercises[r.exercises.length - 2]
     const c = r.exercises[r.exercises.length - 1]
@@ -206,7 +244,23 @@ describe('get_routine', () => {
     expect(t.reps).toBeUndefined()
     expect(c.mode).toBe('cardio')
     expect(c.min).toBe(20)
+    expect(c.minutes).toBe(20)
     expect(c.speed).toBe(8)
+    expect(c.speed_unit).toBe('kmh')
+    expect(c.incline).toBe(7)
+  })
+
+  test('resolves custom cardio mode without explicit mode and formats distance summaries cleanly', () => {
+    S.customEx = [{ id: 'c-run', n: 'Hill Sprint', custom: true, bp: 'cardio' }]
+    S.routines[0].ex.push({ id: 'c-run', sets: 1 })
+    S.routines[0].ex.push({ id: '1234', mode: 'distance', sets: 3, m: 40, weight: 50 })
+    const r = call('get_routine', { routine_id: S.routines[0].id })
+    const customCardio = r.exercises[r.exercises.length - 2]
+    const distance = r.exercises[r.exercises.length - 1]
+    expect(customCardio.mode).toBe('cardio')
+    expect(distance.mode).toBe('distance')
+    expect(distance.summary).toBe('3 × 40 m · 50 kg')
+    expect(exOr('c-run').missing).toBe(true)
   })
 })
 
@@ -250,7 +304,7 @@ describe('get_week_plan', () => {
     expect(after.today_routine_id).toBeNull()
     expect(after.today_routine_name).toBeNull()
     // The override is surfaced on the matching weekday entry.
-    const todayWd = new Date(FAKE_TODAY_ISO + 'T12:00:00Z').getDay()
+    const todayWd = new Date(FAKE_TODAY_ISO + 'T12:00:00').getDay()
     expect(after.weekdays.find(d => d.weekday === todayWd).override_for_today_or_null).toBe('rest')
   })
 
@@ -269,6 +323,124 @@ describe('get_week_plan', () => {
     expect(r.today_routine_id).toBeNull()
     expect(r.today_routine_name).toBeNull()
     r.weekdays.forEach(d => expect(d.routine_id).toBeNull())
+  })
+})
+
+/* ---------- get_week_plan — coach week (S.queue) and pins ---------- */
+
+describe('get_week_plan — coach week and pins', () => {
+  // Today is the pinned Monday 2026-07-27. The planner's queue reuses the demo routines as its
+  // three sessions; the queue was applied that morning.
+  const rid = name => S.routines.find(x => x.name === name).id
+  const SINCE = () => Date.parse('2026-07-27T08:00:00')
+  const coachWeek = (over = {}) => {
+    S.queue = { ids: [rid('Push Day'), rid('Pull Day'), rid('Leg Day')], since: SINCE(), startsOn: FAKE_TODAY_ISO, label: 'W1', ...over }
+    S.week = {}
+  }
+  const logged = (name, d = FAKE_TODAY_ISO) => ({ id: 'w-' + name, d, start: SINCE() + 3600000, end: SINCE() + 7200000, routineIds: [rid(name)], routineId: rid(name), name, entries: [] })
+
+  test('without a coach week: coach_week is null, days run seven dates from today by the weekday plan', () => {
+    const r = call('get_week_plan')
+    expect(r.coach_week).toBeNull()
+    expect(r.days.map(d => d.date)).toEqual(['2026-07-27', '2026-07-28', '2026-07-29', '2026-07-30', '2026-07-31', '2026-08-01', '2026-08-02'])
+    expect(r.days[0]).toMatchObject({ weekday: 1, weekday_name: 'Monday', routine_names: ['Push Day'], planned_by: 'weekday' })
+    expect(r.days[1]).toMatchObject({ routine_ids: [], routine_names: [], planned_by: 'rest' })
+    expect(r.days[2]).toMatchObject({ routine_names: ['Pull Day'], planned_by: 'weekday' })
+    expect(r.today_routine_ids).toEqual([rid('Push Day')])
+    expect(r.today_routine_names).toEqual(['Push Day'])
+  })
+
+  test('a date given several routines in the app (dayPlanIds) lists them all as an override; a stale list is ignored', () => {
+    S.dayPlan = { '2026-07-29': rid('Leg Day') }
+    S.dayPlanIds = { '2026-07-29': [rid('Leg Day'), rid('Push Day')] }
+    let r = call('get_week_plan')
+    expect(r.days[2]).toMatchObject({ routine_names: ['Leg Day', 'Push Day'], planned_by: 'override' })
+    S.dayPlan = { '2026-07-29': rid('Pull Day') }   // an older app changed the day
+    r = call('get_week_plan')
+    expect(r.days[2]).toMatchObject({ routine_names: ['Pull Day'], planned_by: 'override' })
+    delete S.dayPlanIds
+    S.dayPlan = {}
+  })
+
+  test('a weekday holding several routines (combine routines) lists them all; the singular fields keep the first', () => {
+    S.week[2] = [rid('Pull Day'), rid('Leg Day')]
+    const r = call('get_week_plan')
+    const tue = r.weekdays.find(d => d.weekday === 2)
+    expect(tue.routine_ids).toEqual([rid('Pull Day'), rid('Leg Day')])
+    expect(tue.routine_names).toEqual(['Pull Day', 'Leg Day'])
+    expect(tue.routine_id).toBe(rid('Pull Day'))
+    expect(tue.routine_name).toBe('Pull Day')
+    expect(r.days[1]).toMatchObject({ routine_names: ['Pull Day', 'Leg Day'], planned_by: 'weekday' })
+    // …and a legacy single id still reads as a one-item list.
+    expect(r.weekdays.find(d => d.weekday === 1).routine_ids).toEqual([rid('Push Day')])
+  })
+
+  test('a coach week: today is the first undone session, the other days carry nothing, and the week is described', () => {
+    coachWeek()
+    const r = call('get_week_plan')
+    expect(r.coach_week).toMatchObject({ label: 'W1', starts_on: FAKE_TODAY_ISO, waiting: false, complete: false })
+    expect(r.coach_week.sessions.map(x => x.state)).toEqual(['next', 'later', 'later'])
+    expect(r.coach_week.sessions.map(x => x.pinned_to)).toEqual([null, null, null])
+    expect(r.today_routine_name).toBe('Push Day')
+    expect(r.days[0]).toMatchObject({ routine_names: ['Push Day'], planned_by: 'coach' })
+    r.days.slice(1).forEach(d => expect(d).toMatchObject({ routine_ids: [], planned_by: 'rest' }))
+    // The weekday table is the user's own plan only — empty here.
+    r.weekdays.forEach(d => expect(d.routine_ids).toEqual([]))
+  })
+
+  test('a done session moves today to the next one; the rest of the week still floats', () => {
+    coachWeek()
+    S.workouts.push(logged('Push Day'))
+    const r = call('get_week_plan')
+    expect(r.coach_week.sessions.map(x => x.state)).toEqual(['done', 'next', 'later'])
+    expect(r.today_routine_name).toBe('Pull Day')
+    expect(r.days[0].planned_by).toBe('coach')
+  })
+
+  test('a session pinned to a date sits there, is skipped today, and the pin is fulfilled once done', () => {
+    coachWeek()
+    S.dayPlan['2026-07-29'] = rid('Leg Day')
+    let r = call('get_week_plan')
+    expect(r.coach_week.sessions[2]).toMatchObject({ state: 'pinned', pinned_to: '2026-07-29' })
+    expect(r.days[2]).toMatchObject({ date: '2026-07-29', routine_names: ['Leg Day'], planned_by: 'pinned' })
+    expect(r.today_routine_name).toBe('Push Day')
+    // Done early: the pin reads as no override and Wednesday goes back to floating (nothing there).
+    S.workouts.push(logged('Leg Day'))
+    r = call('get_week_plan')
+    expect(r.coach_week.sessions[2].state).toBe('done')
+    expect(r.days[2]).toMatchObject({ routine_ids: [], planned_by: 'rest' })
+  })
+
+  test('a coach week waiting for its start day: today is the weekday plan, the week says when it starts', () => {
+    coachWeek({ startsOn: '2026-08-03' })
+    S.week = { 1: rid('Push Day') }
+    const r = call('get_week_plan')
+    expect(r.coach_week).toMatchObject({ waiting: true, starts_on: '2026-08-03' })
+    expect(r.days[0]).toMatchObject({ routine_names: ['Push Day'], planned_by: 'weekday' })
+  })
+
+  test('the user\'s own weekday routine rides along beside the coach session', () => {
+    coachWeek({ ids: [rid('Push Day'), rid('Pull Day')] })
+    S.week = { 1: [rid('Leg Day')] }
+    const r = call('get_week_plan')
+    expect(r.today_routine_names).toEqual(['Push Day', 'Leg Day'])
+    expect(r.today_routine_name).toBe('Push Day')
+    expect(r.days[0].planned_by).toBe('coach')
+    expect(r.weekdays.find(d => d.weekday === 1).routine_names).toEqual(['Leg Day'])
+  })
+
+  test('rest and routine overrides are named as such', () => {
+    coachWeek()
+    S.dayPlan[FAKE_TODAY_ISO] = 'rest'
+    S.dayPlan['2026-07-28'] = rid('Leg Day')   // a coach id → a pin, not an override
+    let r = call('get_week_plan')
+    expect(r.days[0]).toMatchObject({ routine_ids: [], planned_by: 'rest_override' })
+    expect(r.days[1].planned_by).toBe('pinned')
+    S.queue = null
+    S.week = { 1: rid('Push Day') }
+    S.dayPlan = { '2026-07-28': rid('Leg Day') }
+    r = call('get_week_plan')
+    expect(r.days[1]).toMatchObject({ routine_names: ['Leg Day'], planned_by: 'override' })
   })
 })
 
@@ -300,6 +472,38 @@ describe('list_workouts', () => {
     })
   })
 
+  // A unilateral set is one row carrying both sides, and setsDone() counts each side that was
+  // done, so the planned count has to count sides too — the app pairs it with setUnitsTotal().
+  // Counting rows read a fully done per-side session as twice the plan (#691).
+  test('a per-side session counts planned sets in the same units as done ones', () => {
+    const CURL = '0294'
+    const side = rDone => ({
+      w: 20, r: 16, done: rDone,
+      sides: { L: { w: 20, r: 8, done: true }, R: { w: 20, r: 8, done: rDone } }
+    })
+    S.workouts = [{
+      id: 'w1', d: '2026-07-06', start: Date.parse('2026-07-06T10:00:00'), end: Date.parse('2026-07-06T11:00:00'), name: 'S',
+      entries: [{ id: CURL, target: { sets: 3, reps: 8, weight: 20, perSide: true }, sets: [side(true), side(true), side(false)] }]
+    }]
+    _seedStateForTests(S)
+    const listed = call('list_workouts').workouts[0]
+    expect(listed.sets_done).toBe(5)
+    expect(listed.sets_planned).toBe(6)
+    expect(listed.sets_ratio).toBe('5/6')
+    expect(call('get_workout', { workout_id: 'w1' }).sets_planned).toBe(6)
+  })
+
+  // Equipment per gym (#808): a workout says which gym it was done at, one from before says nothing.
+  test('a workout names the gym it was done at', () => {
+    const at = d => ({ id: 'g' + d, d, start: Date.parse(d + 'T10:00:00'), end: Date.parse(d + 'T11:00:00'), name: 'S', entries: [] })
+    S.workouts = [{ ...at('2026-07-06'), gym: { id: 'eqhome', name: 'Home gym' } }, at('2026-07-03')]
+    _seedStateForTests(S)
+    const listed = call('list_workouts').workouts
+    expect(listed.find(w => w.id === 'g2026-07-06').gym).toBe('Home gym')
+    expect(listed.find(w => w.id === 'g2026-07-03').gym).toBe(null)
+    expect(call('get_workout', { workout_id: 'g2026-07-06' }).gym).toBe('Home gym')
+  })
+
   test('date range filter narrows results (closed interval, both endpoints inclusive)', () => {
     const all = call('list_workouts')
     expect(all.workouts.length).toBeGreaterThan(2)
@@ -321,6 +525,26 @@ describe('list_workouts', () => {
     const r = call('list_workouts', { limit: 3 })
     expect(r.returned_count).toBeLessThanOrEqual(3)
     expect(r.total_count).toBeGreaterThanOrEqual(r.returned_count)
+  })
+
+  test('"how many did I do in March" is answerable: matching_count and truncated', () => {
+    const wk = (id, d) => ({
+      id, d, start: Date.parse(d + 'T10:00:00'), end: Date.parse(d + 'T11:00:00'), name: 'S', routineId: S.routines[0].id,
+      entries: [{ id: '0025', target: { sets: 1, reps: 5, weight: 100 }, sets: [{ done: true, w: 100, r: 5 }] }]
+    })
+    S.workouts = []
+    for (let i = 1; i <= 40; i++) S.workouts.push(wk('mar' + i, '2026-03-' + String((i % 28) + 1).padStart(2, '0')))
+    for (let i = 1; i <= 300; i++) S.workouts.push(wk('jan' + i, '2026-01-' + String((i % 28) + 1).padStart(2, '0')))
+    _seedStateForTests(S)
+    const r = call('list_workouts', { from: '2026-03-01', to: '2026-03-31' })
+    expect(r.total_count).toBe(340)          // unchanged meaning: all-time, before the filter
+    expect(r.matching_count).toBe(40)        // in the range asked for
+    expect(r.returned_count).toBe(25)        // and how many came back
+    expect(r.truncated).toBe(true)
+    expect(r.workouts.every(w => w.date.startsWith('2026-03'))).toBe(true)
+    const whole = call('list_workouts', { from: '2026-03-01', to: '2026-03-31', limit: 200 })
+    expect(whole.returned_count).toBe(40)
+    expect(whole.truncated).toBe(false)
   })
 })
 
@@ -393,6 +617,19 @@ describe('get_workout', () => {
     expect(w.entries[3].sets[0].label).toBe('20 min @ 8 km/h')   // cardio
   })
 
+  test('a set taken to failure says so, in its label and as a flag', () => {
+    S.workouts = [{
+      id: 'synth-f', d: '2026-07-25', start: 0, end: 1800000, routineId: 'x', name: 'Synth',
+      bw: 78, vol: 0, prs: [],
+      entries: [{ id: 'squat', target: { mode: 'reps' }, sets: [{ w: 60, r: 5, done: true }, { w: 60, r: 9, done: true, failure: true }] }]
+    }]
+    const [plain, failed] = call('get_workout', { date: '2026-07-25' }).entries[0].sets
+    expect(plain.label).toBe('60×5')
+    expect('failure' in plain).toBe(false)
+    expect(failed.label).toBe('60×9 F')
+    expect(failed.failure).toBe(true)
+  })
+
   test('infers cardio mode from the exercise id when the target has no mode key', () => {
     // Reproduces the review bug: the sheet saves a cardio target as {sets, min, speed} with
     // no mode and no id. modeOf must fall through to isCardio(id), which needs the id on the
@@ -408,6 +645,26 @@ describe('get_workout', () => {
     const w = call('get_workout', { date: '2026-07-25' })
     expect(w.entries[0].mode).toBe('cardio')
     expect(w.entries[0].sets[0].label).toBe('20 min @ 8 km/h')
+  })
+
+  test('indexes custom exercises when reading workout entries and set labels', () => {
+    S.customEx = [
+      { id: 'c-bw', n: 'Ring Dip', custom: true, bp: 'chest', eq: 'body weight' },
+      { id: 'c-run', n: 'Hill Sprint', custom: true, bp: 'cardio' },
+    ]
+    S.workouts = [{
+      id: 'w-custom', d: '2026-07-25', start: 0, end: 1800000, routineId: 'x', name: 'Custom',
+      bw: 78, vol: 0, prs: [],
+      entries: [
+        { id: 'c-bw', target: { sets: 2, reps: 10 }, sets: [{ w: 0, r: 10, done: true }] },
+        { id: 'c-run', target: { sets: 1, min: 20, speed: 9 }, sets: [{ min: 20, speed: 9, done: true }] },
+      ]
+    }]
+    const w = call('get_workout', { workout_id: 'w-custom' })
+    expect(w.entries[0].sets[0].label).toBe('10')
+    expect(w.entries[1].mode).toBe('cardio')
+    expect(w.entries[1].sets[0].label).toBe('20 min @ 9 km/h')
+    expect(exOr('c-bw').missing).toBe(true)
   })
 })
 
@@ -443,6 +700,18 @@ describe('get_bodyweight', () => {
     expect(r.goal).toBeNull()
     r.entries.forEach(e => expect(e.delta_vs_goal).toBeNull())
     expect(r.latest.delta_vs_goal).toBeNull()
+  })
+
+  // #859: a day with several weigh-ins lists them with their times; its weight is the profile's daily value.
+  test('lists a day\'s weigh-ins with their times, and names the daily value', () => {
+    S.bodyweight.push({ d: '2099-01-02', w: 80.8, t: 3, ins: [{ id: 'a', at: '07:05', w: 80.2, t: 1 }, { id: 'b', at: '21:40', w: 81.4, t: 3, src: 'hc' }] })
+    S.bwDaily = 'avg'
+    const r = call('get_bodyweight', { from: '2099-01-02', to: '2099-01-02' })
+    expect(r.daily_value).toBe('avg')
+    expect(r.entries).toEqual([{ date: '2099-01-02', weight: 80.8, delta_vs_goal: expect.any(Number), readings: [{ time: '07:05', weight: 80.2 }, { time: '21:40', weight: 81.4, source: 'hc' }] }])
+    const old = call('get_bodyweight').entries[0]
+    expect(old.readings).toHaveLength(1)
+    expect(old.readings[0].weight).toBe(old.weight)
   })
 })
 
@@ -492,6 +761,59 @@ describe('estimate_1rm', () => {
     expect(epley.best.est).not.toBeCloseTo(brz.best.est, 1)
   })
 
+  // Both halves of this tool are one reading of one history. A unilateral set is a single row
+  // carrying both sides, so the row's own `r` is L+R and goes over the rep cap while each side's
+  // reps do not; before the PR table asked bestSetOf() the same way the per-exercise answer does,
+  // the exercise had a 1RM and no line in the table at the same time.
+  test('the PR table and the per-exercise best agree on a per-side exercise', () => {
+    const CURL = '0294'
+    const side = (w, r, rDone, lDone = true) => ({
+      w, r: r * 2, done: lDone && rDone,
+      sides: { L: { w, r, done: lDone }, R: { w, r, done: rDone } }
+    })
+    S.workouts = [{
+      id: 'w1', d: '2026-07-06', start: Date.parse('2026-07-06T10:00:00'), end: Date.parse('2026-07-06T11:00:00'), name: 'S',
+      entries: [{ id: CURL, target: { sets: 3, reps: 8, weight: 20, perSide: true }, sets: [side(20, 8, true), side(20, 8, true), side(22, 8, false)] }]
+    }]
+    _seedStateForTests(S)
+    const one = call('estimate_1rm', { exercise_id: CURL })
+    const row = call('estimate_1rm', {}).pr_table.find(p => p.exId === CURL)
+    expect(one.best).toBeTruthy()
+    expect(row).toBeTruthy()
+    expect(row.est).toBeCloseTo(one.best.est, 3)
+    expect(row.w).toBe(one.best.w)
+    expect(row.r).toBe(one.best.r)
+  })
+
+  // The app keeps an assistance machine out of the estimate, the curve and the strength list
+  // (bestSetOf, issue #232): the load is the help you were given, so Epley on it would rise as
+  // you got weaker and call that a record. The PR table scanned the rows itself and listed it.
+  test('an assistance machine is not in the PR table, the same as in the app', () => {
+    const ASSISTED_PULL_UP = '0017'
+    S.workouts = [{
+      id: 'w1', d: '2026-07-06', start: Date.parse('2026-07-06T10:00:00'), end: Date.parse('2026-07-06T11:00:00'), name: 'S',
+      entries: [{ id: ASSISTED_PULL_UP, target: { sets: 2, reps: 8, weight: 30 }, sets: [{ done: true, w: 30, r: 8 }, { done: true, w: 25, r: 8 }] }]
+    }]
+    _seedStateForTests(S)
+    expect(bestSetOf(S.workouts[0].entries[0])).toBeNull()
+    expect(call('estimate_1rm', {}).pr_table.find(p => p.exId === ASSISTED_PULL_UP)).toBeUndefined()
+    expect(call('estimate_1rm', { exercise_id: ASSISTED_PULL_UP }).best).toBeNull()
+  })
+
+  test('excludes custom assisted exercises from estimate_1rm and pr_table', () => {
+    S.customEx = [{ id: 'c-dip', n: 'Assisted Dip', custom: true, assisted: true, bp: 'chest' }]
+    S.workouts = [{
+      id: 'w1', d: '2026-07-06', start: Date.parse('2026-07-06T10:00:00'), end: Date.parse('2026-07-06T11:00:00'), name: 'S',
+      entries: [{ id: 'c-dip', target: { id: 'c-dip' }, sets: [{ done: true, w: 30, r: 8 }, { done: true, w: 25, r: 8 }] }]
+    }]
+    _seedStateForTests(S)
+    const one = call('estimate_1rm', { exercise_id: 'c-dip' })
+    expect(one.best).toBeNull()
+    expect(one.trend).toEqual([])
+    expect(call('estimate_1rm', {}).pr_table.find(p => p.exId === 'c-dip')).toBeUndefined()
+    expect(exOr('c-dip').missing).toBe(true)
+  })
+
   test('exercises with no reps-mode history get null best + empty trend (not a 0 estimate)', () => {
     S.workouts = []
     _seedStateForTests(S)
@@ -500,6 +822,39 @@ describe('estimate_1rm', () => {
     expect(r.trend).toEqual([])
     const table = call('estimate_1rm', {}).pr_table
     expect(table).toEqual([])
+  })
+
+  test('an id that does not exist says so, and is not confused with "never trained"', () => {
+    const r = call('estimate_1rm', { exercise_id: 'not-an-exercise-at-all' })
+    expect(r.best).toBeNull()
+    expect(r.exercise.unknown).toBe(true)
+    expect(r.no_estimate_reason).toMatch(/No exercise with id "not-an-exercise-at-all" exists/)
+    expect(r.no_estimate_reason).not.toMatch(/No completed sets logged/)
+    // a real exercise with no history keeps the answer about the training, not about the id
+    S.workouts = []
+    _seedStateForTests(S)
+    const real = call('estimate_1rm', { exercise_id: LEG_PRESS_ID })
+    expect(real.exercise.unknown).toBeUndefined()
+    expect(real.no_estimate_reason).toBe('No completed sets logged for this exercise.')
+  })
+
+  test('an empty exercise_id is a validation error, not the whole PR table', async () => {
+    const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js')
+    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js')
+    const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js')
+    const t = TOOLS.find(x => x.name === 'estimate_1rm')
+    const server = new McpServer({ name: 'opengym', version: '0.1.0' })
+    server.tool(t.name, t.description, t.schema, async p => ({ content: [{ type: 'text', text: JSON.stringify(t.handler(p || {})) }] }))
+    const client = new Client({ name: 'tools-test', version: '1' })
+    const [ct, st] = InMemoryTransport.createLinkedPair()
+    await Promise.all([server.connect(st), client.connect(ct)])
+    const r = await client.callTool({ name: 'estimate_1rm', arguments: { exercise_id: '' } }).then(
+      x => ({ ok: !x.isError, text: x.content?.[0]?.text || '' }),
+      e => ({ code: e.code, text: String(e.message) })
+    )
+    expect(r.ok).not.toBe(true)
+    expect(String(r.code ?? r.text)).toContain('-32602')
+    expect(r.text).not.toContain('pr_table')
   })
 
   test('a heavy warm-up is never a PR — the table matches the app, which excludes warm-ups', () => {
@@ -643,13 +998,58 @@ describe('muscle_balance', () => {
     expect(month).toBeLessThanOrEqual(all)
   })
 
+  test('"last 7 days" is 7 calendar dates, including for workouts that carry no clock', () => {
+    // Imported or hand-added sessions have no w.start and fall back to their date at local noon.
+    // Against an instant 7x24h back, noon on the 7th day ago is still inside the window, so the
+    // week spanned 8 dates.
+    const iso = d => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0')
+    S.workouts = Array.from({ length: 40 }, (_, i) => ({
+      id: 'd' + i, d: iso(new Date(Date.now() - i * 86400000)),
+      entries: [{ id: '0025', sets: [{ done: true, w: 100, r: 5 }] }]
+    }))
+    _seedStateForTests(S)
+    expect(call('muscle_balance', { period: 'week' }).workouts_in_period).toBe(7)
+    expect(call('muscle_balance', { period: 'month' }).workouts_in_period).toBe(30)
+    // and the reported cutoff is the oldest date in the window
+    expect(call('muscle_balance', { period: 'week' }).cutoff_iso).toBe(iso(new Date(Date.now() - 6 * 86400000)))
+  })
+
+  // TZ east of Greenwich: there the UTC date of the cutoff instant is a day behind the local one,
+  // which is the bug. Node re-reads process.env.TZ, so this block owns its own zone and clock.
+  describe('the reported cutoff is a local date, like every other date in this API', () => {
+    const TZ = process.env.TZ
+    beforeAll(() => { process.env.TZ = 'Asia/Tokyo'; vi.setSystemTime(new Date('2026-07-27T08:00:00')) })
+    afterAll(() => { process.env.TZ = TZ; vi.setSystemTime(new Date(FAKE_TODAY_ISO + 'T12:00:00')) })
+
+    // Workouts imported without a clock (no w.start) fall back to their date at local noon, so
+    // they are the probe for which calendar dates the window really accepts.
+    const dated = (id, iso) => ({ id, d: iso, entries: [{ id: '0025', sets: [{ done: true, w: 100, r: 5 }] }] })
+    const dayBefore = iso => {
+      const [y, m, d] = iso.split('-').map(Number)
+      const p = new Date(y, m - 1, d - 1)
+      return p.getFullYear() + '-' + String(p.getMonth() + 1).padStart(2, '0') + '-' + String(p.getDate()).padStart(2, '0')
+    }
+
+    for (const period of ['week', 'month']) {
+      test(`${period}: cutoff_iso is the first date the filter accepts`, () => {
+        const iso = call('muscle_balance', { period }).cutoff_iso
+        expect(iso).toMatch(/^\d{4}-\d{2}-\d{2}$/)
+        S.workouts = [dated('on-the-cutoff', iso), dated('the-day-before', dayBefore(iso))]
+        _seedStateForTests(S)
+        const r = call('muscle_balance', { period })
+        expect(r.cutoff_iso).toBe(iso)
+        expect(r.workouts_in_period).toBe(1)   // the reported day counts; the one before it does not
+      })
+    }
+  })
+
   test('zero-workout state still returns all 18 muscles as neglected (not empty)', () => {
     S.workouts = []
     const r = call('muscle_balance', { period: 'all' })
     expect(r.workouts_in_period).toBe(0)
     expect(r.worked).toEqual([])
     expect(r.neglected.length).toBe(r.muscle_order_head_to_toe.length)
-    expect(r.neglected.length).toBe(18)
+    expect(r.neglected.length).toBe(21)  // 18 muscles, the shoulder in three heads and the lats on their own since 1.4.5 (#638)
   })
 })
 
@@ -670,7 +1070,8 @@ describe('shared: no-state fallback', () => {
       estimate_1rm: {},
       muscle_balance: { period: 'all' }
     }
-    for (const t of TOOLS) {
+    // search_exercises reads the library, which is there without any profile.
+    for (const t of TOOLS.filter(t => t.name !== 'search_exercises')) {
       const r = t.handler(calls[t.name] || {})
       expect(r).toHaveProperty('error')
     }
@@ -688,7 +1089,7 @@ describe('shared: no-state fallback', () => {
 // beats the confirmed working weight, which beats the routine's own number — because getting
 // it backwards is how a coach ends up telling someone to squat a weight the app never shows.
 describe('preview_session', () => {
-  const WD = new Date(FAKE_TODAY_ISO + 'T12:00:00Z').getDay()
+  const WD = new Date(FAKE_TODAY_ISO + 'T12:00:00').getDay()
 
   // One routine, one exercise, scheduled for the pinned "today". Nothing from the demo seed,
   // so the arithmetic below is checkable by hand.
@@ -702,6 +1103,33 @@ describe('preview_session', () => {
     S.exWeights = exWeights
     _seedStateForTests(S)
   }
+
+  // The session builder reads equipment and body part from the global exercise index, which holds
+  // no custom exercises here (see customOf in tools.js). A custom leg lift then ramped on the small
+  // load step, where the app, which registers its customs, takes the larger one for legs.
+  test('a custom leg lift ramps on the same load step as in the app, and the index is left as it was', () => {
+    const custom = { id: 'c-hack', n: 'Hack Squat (mine)', bp: 'upper legs', eq: 'barbell', tg: 'quads', sm: [], custom: true }
+    S.customEx = [custom]
+    only({ id: 'c-hack', sets: 3, reps: 8, weight: 90, warmupSets: 2 }, { prog: 'off' })
+    try {
+      const r = call('preview_session')
+      expect(r.exercises[0].opening_sets.filter(x => x.phase === 'warmup').map(x => x.w)).toEqual([45, 65])
+      expect(exOr('c-hack').missing).toBe(true)   // taken back out of the index
+    } finally {
+      S.customEx = []
+      _seedStateForTests(S)
+    }
+  })
+
+  test('triple progression previews its per-set aims and failure plan', () => {
+    only({ id: '0025', sets: 3, setsMax: 5, reps: 12, repsMin: 8, weight: 50, lastToFailure: true }, { prog: 'triple' })
+    const e = call('preview_session').exercises[0]
+    expect(e.prescription).toMatchObject({ kind: 'first', sets: 3, reps: 8, row_reps: [8, 8, 8] })
+    expect(e.opening_sets.map(s => s.r)).toEqual([8, 8, 8])
+    expect(e.opening_sets.map(s => !!s.failure)).toEqual([false, false, true])
+    // The plan line marks a set to failure (history.js failureSuffix): "(+)" when only some sets go there.
+    expect(e.planned.summary).toBe('3–5 × 8–12(+) · 50 kg')
+  })
 
   test('defaults to the routine scheduled for today', () => {
     only({ id: '0025', sets: 3, reps: 8, weight: 50 })
@@ -791,6 +1219,15 @@ describe('preview_session', () => {
     expect(e.changed).toContain('reps')
   })
 
+  test('a skill ladder\'s first session opens at the bottom of the range, and says the policy set it (#1436)', () => {
+    only({ id: '0662', sets: 3, reps: 12, repsMin: 5, weight: 0, bodyweight: true, prog: 'ladder' })
+    const e = call('preview_session').exercises[0]
+    expect(e.prescription.kind).toBe('first')
+    expect(e.opening_sets.map(s => s.r)).toEqual([5, 5, 5])
+    expect(e.reps_source).toBe('progression')
+    expect(e.changed).toContain('reps')
+  })
+
   test('the weight comes from this routine\'s own last session, not another routine\'s (#216)', () => {
     only({ id: '0025', sets: 2, reps: 10, weight: 60 }, {
       workouts: [
@@ -817,7 +1254,7 @@ describe('preview_session', () => {
     })
     const e = call('preview_session').exercises[0]
     expect(e.prescription.kind).toBe('hold')
-    expect(e.prescription.why).toBe('Plan changed — starting from your new target.')
+    expect(e.prescription.why).toBe('Plan changed, so starting from your new target.')
     expect(e.opening_sets.map(s => [s.w, s.r])).toEqual([[60, 10], [60, 10]])
     expect(e.reps_source).toBe('routine_plan')
     expect(e.differs_from_plan).toBe(false)
@@ -865,6 +1302,28 @@ describe('preview_session', () => {
     expect(out.overridden_count).toBe(0)
   })
 
+  test('progression off under "start from your last session" reports last time as the source (#217)', () => {
+    only({ id: '0025', sets: 2, reps: 8, weight: 50 }, {
+      prog: 'off',
+      workouts: [{
+        id: 'w1', d: '2026-07-20', routineId: 'r-preview', name: 'Preview',
+        entries: [{ id: '0025', target: { id: '0025', sets: 2, reps: 8, weight: 50 }, sets: [{ w: 60, r: 6, done: true }, { w: 60, r: 6, done: true }] }]
+      }]
+    })
+    S.startFrom = 'last'
+    _seedStateForTests(S)
+    try {
+      const e = call('preview_session').exercises[0]
+      expect(e.prescription.kind).toBe('off')
+      expect(e.opening_sets.map(s => [s.w, s.r])).toEqual([[60, 6], [60, 6]])
+      expect(e.weight_source).toBe('last_session')
+      expect(e.reps_source).toBe('last_session')
+    } finally {
+      delete S.startFrom
+      _seedStateForTests(S)
+    }
+  })
+
   test('a deload routine (excludeFromProgression) opens its own numbers even under a policy', () => {
     only({ id: '0025', sets: 3, reps: 5, weight: 50 }, {
       prog: 'linear', routine: { excludeFromProgression: true },
@@ -899,6 +1358,31 @@ describe('preview_session', () => {
     only({ id: '0025', sets: 3, reps: 8, weight: 50 })
     expect(() => call('preview_session', { routine_id: 'nope' })).toThrow(/no routine with id/)
   })
+
+  test('keeps custom exercises indexed through preview mapping and formats distance and mph cardio labels', () => {
+    S.customEx = [{ id: 'c-run', n: 'Hill Sprint', custom: true, bp: 'cardio' }]
+    S.unit = 'lb'
+    S.speedUnit = 'mph'
+    S.routines = [{
+      id: 'r-preview', name: 'Preview', emoji: 'barbell', prog: 'off',
+      ex: [
+        { id: 'c-run', sets: 1 },
+        { id: '1234', mode: 'distance', sets: 3, m: 40, weight: 50 },
+        { id: '3666', mode: 'cardio', sets: 1, min: 20, speed: 9.66 },
+      ]
+    }]
+    S.week = { [WD]: 'r-preview' }
+    S.dayPlan = {}
+    S.workouts = []
+    S.exWeights = {}
+    _seedStateForTests(S)
+    const out = call('preview_session')
+    expect(out.exercises[0].mode).toBe('cardio')
+    expect(out.exercises[1].planned.summary).toBe('3 × 40 m · 50 lb')
+    expect(out.exercises[2].planned.summary).toBe('1 × 20 min @ 6 mph')
+    expect(out.exercises[2].opening_sets[0].label).toBe('20 min @ 6 mph')
+    expect(exOr('c-run').missing).toBe(true)
+  })
 })
 
 /* ---------- a workout's photos and videos ---------- */
@@ -923,6 +1407,445 @@ describe('workout photos and videos never leave through MCP', () => {
     for (const a of answers) {
       const json = JSON.stringify(a)
       for (const leak of [HASH, POSTER, '"media"', '"poster"', 'video/mp4']) expect(json).not.toContain(leak)
+    }
+  })
+})
+
+/* ---------- the documented `to` default ---------- */
+
+describe('`to` defaults to today, as documented', () => {
+  test('a workout and a weigh-in dated in the future are not "the most recent"', () => {
+    // Another device with a wrong clock writes a 2099 row. Both tools document `to` as
+    // "Defaults to today" and had no default at all, so that row was listed first and read as
+    // the latest weight.
+    S.workouts.push({ id: 'w-future', d: '2099-01-01', name: 'Time Machine', routineId: S.routines[0].id, start: 1, end: 2, entries: [] })
+    S.bodyweight.push({ d: '2099-01-01', w: 1 })
+    _seedStateForTests(S)
+    const lw = call('list_workouts')
+    expect(lw.workouts.map(w => w.date)).not.toContain('2099-01-01')
+    expect(lw.workouts[0].date).toBe(NEWEST_WORKOUT.date)
+    const bw = call('get_bodyweight')
+    expect(bw.entries.map(e => e.date)).not.toContain('2099-01-01')
+    expect(bw.latest.date).toBe(LATEST_BW.date)
+    expect(bw.latest.weight).toBe(LATEST_BW.weight)
+    // …and asking for them explicitly still works
+    expect(call('list_workouts', { to: '2099-12-31' }).workouts[0].date).toBe('2099-01-01')
+    expect(call('get_bodyweight', { to: '2099-12-31' }).latest.date).toBe('2099-01-01')
+  })
+})
+
+/* ---------- argument validation at the real SDK boundary ---------- */
+
+// Driven through McpServer + an in-memory transport with the registration loop from src/index.js,
+// because the thing under test is what zod does to the arguments BEFORE a handler ever runs.
+describe('date arguments must be dates the calendar has', () => {
+  let client
+
+  beforeAll(async () => {
+    const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js')
+    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js')
+    const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js')
+    const server = new McpServer({ name: 'opengym', version: '0.1.0' })
+    for (const t of TOOLS) {
+      server.tool(t.name, t.description, t.schema, async (params) => {
+        try {
+          return { content: [{ type: 'text', text: JSON.stringify(t.handler(params || {}), null, 2) }] }
+        } catch (err) {
+          return { isError: true, content: [{ type: 'text', text: `${err.code || 'ERROR'}: ${err.message}` }] }
+        }
+      })
+    }
+    client = new Client({ name: 'tools-test', version: '1' })
+    const [ct, st] = InMemoryTransport.createLinkedPair()
+    await Promise.all([server.connect(st), client.connect(ct)])
+  })
+
+  const shot = (name, args) => client.callTool({ name, arguments: args }).then(
+    r => ({ ok: !r.isError, text: r.content?.[0]?.text || '' }),
+    e => ({ rejected: true, code: e.code, message: String(e.message) })
+  )
+
+  test('February 30th is refused, not answered for March 2nd', async () => {
+    for (const [tool, args] of [
+      ['preview_session', { date: '2026-02-30' }],
+      ['get_workout', { date: '2026-02-30' }],
+      ['list_workouts', { from: '2026-13-45' }],
+      ['list_workouts', { to: '0000-00-00' }],
+      ['get_bodyweight', { to: '2026-02-30' }],
+      ['get_bodyweight', { from: '2025-02-29' }]      // 2024 had one, 2025 did not
+    ]) {
+      const r = await shot(tool, args)
+      const where = `${tool} ${JSON.stringify(args)}`
+      // The SDK answers an invalid-params rejection either as a throw or as an error result
+      // carrying the same code; both are the -32602 the client sees, neither runs the handler.
+      expect(r.ok, `${where} must be refused`).not.toBe(true)
+      expect(String(r.code ?? r.text), where).toContain('-32602')
+      expect(String(r.message ?? r.text), where).toMatch(/not a date the calendar has|must be YYYY-MM-DD/)
+    }
+  })
+
+  test('real dates, including a leap day, still get through', async () => {
+    for (const args of [{ from: '2026-02-28', to: '2026-07-27' }, { from: '2024-02-29' }]) {
+      const r = await shot('list_workouts', args)
+      expect(r.rejected).toBeUndefined()
+      expect(r.ok).toBe(true)
+    }
+  })
+})
+
+/* ---------- get_programme (#159) ---------- */
+
+describe('get_programme', () => {
+  const block = () => ({ id: 'P', name: 'Block', at: 1, days: { 1: [S.routines[0].id] }, weeks: [{ rpe: 7, t: { '0025': { pct: 75 } } }, { deload: true }] })
+
+  test('lists the programmes and nothing running by default', () => {
+    S.programmes = { P: block() }
+    _seedStateForTests(S)
+    const r = call('get_programme')
+    expect(r.running).toBeNull()
+    expect(r.programmes).toHaveLength(1)
+    expect(r.programmes[0]).toMatchObject({ id: 'P', weeks: 2, schedule: { kind: 'weekdays', days: { Monday: ['Push Day'] } } })
+    expect(r.programmes[0].week_targets[0]).toEqual({ deload: false, rpe: 7, targets: [{ exercise_id: '0025', exercise_name: 'barbell bench press', routine_id: null, pct_1rm: 75, rpe: null }] })
+  })
+
+  test('the running one: its week and this week\'s targets, and preview_session opens at them', () => {
+    S.programmes = { P: block() }
+    S.week = { 1: [S.routines[0].id] }
+    S.programme = { id: 'P', startedOn: FAKE_TODAY_ISO, cycle: 1, bump: 0, saved: { week: {} } }
+    _seedStateForTests(S)
+    const r = call('get_programme')
+    expect(r.running).toMatchObject({ id: 'P', week: 1, weeks: 2, paused: false, done: false })
+    expect(r.running.this_week.rpe).toBe(7)
+    const bench = call('preview_session').exercises.find(e => e.id === '0025')
+    expect(bench.prescription).toMatchObject({ kind: 'programme', programme: { week: 1, weeks: 2, pct_1rm: 75, target_rpe: 7 } })
+    expect(bench.weight_source).toBe('programme')
+    expect(bench.reps_source).toBe('routine_plan')
+  })
+
+  test('a profile without programmes answers empty', () => {
+    const r = call('get_programme')
+    expect(r).toMatchObject({ running: null, programmes: [] })
+  })
+})
+
+/* ---------- form videos (v1.4.4): a count, never the videos ---------- */
+
+describe('get_workout and form videos', () => {
+  const HASH = 'ab'.repeat(32)
+  const POSTER = 'cd'.repeat(32)
+  const ref = { kind: 'video', hash: HASH, mime: 'video/mp4', size: 4000000, width: 720, height: 1280, dur: 9, poster: { hash: POSTER, mime: 'image/webp', size: 9000, width: 270, height: 480 }, at: 1 }
+  test('says how many sets were filmed, and nothing else about them', () => {
+    const w = S.workouts.find(x => x.d === NEWEST_WORKOUT.date)
+    w.entries[0].sets[0].media = [ref]
+    w.entries[1].sets[1].media = [{ ...ref, hash: 'ef'.repeat(32), local: true }]
+    _seedStateForTests(S)
+    const out = call('get_workout', { workout_id: w.id })
+    expect(out.form_videos).toBe(2)
+    expect(out.entries[0].form_videos).toBe(1)
+    expect(out.entries[1].form_videos).toBe(1)
+    const text = JSON.stringify(out)
+    for (const leak of [HASH, POSTER, 'ef'.repeat(32), 'video/mp4', '"media"']) expect(text).not.toContain(leak)
+    // And the summaries do not mention them at all.
+    expect(JSON.stringify(call('list_workouts', {}))).not.toContain(HASH)
+  })
+  test('a workout without any has no form_videos field', () => {
+    const w = S.workouts.find(x => x.d === NEWEST_WORKOUT.date)
+    const out = call('get_workout', { workout_id: w.id })
+    expect('form_videos' in out).toBe(false)
+    expect(out.entries.every(e => !('form_videos' in e))).toBe(true)
+  })
+})
+
+/* ---------- a note on one set (v1.4.5) ---------- */
+
+describe('get_workout set notes', () => {
+  test('a set with a note carries it, one without has no note field', () => {
+    const w0 = S.workouts.find(w => (w.entries || []).some(e => (e.sets || []).length > 1))
+    const prev = w0.entries[0].sets[0].note
+    w0.entries[0].sets[0].note = '  grip slipped '
+    _seedStateForTests(S)
+    try {
+      const w = call('get_workout', { workout_id: w0.id })
+      expect(w.entries[0].sets[0].note).toBe('grip slipped')
+      expect('note' in w.entries[0].sets[1]).toBe(false)
+    } finally {
+      if (prev === undefined) delete w0.entries[0].sets[0].note; else w0.entries[0].sets[0].note = prev
+      _seedStateForTests(S)
+    }
+  })
+})
+
+describe('search_exercises (sub-connect-146)', () => {
+  test('finds catalogue exercises with ids, filters by body part and equipment, and is allowed to any reading token', async () => {
+    const { searchExercises } = await import('../src/tools.js')
+    const { toolAllowed } = await import('../src/server.js')
+    const r = searchExercises.handler({ query: 'barbell bench press', limit: 5 })
+    expect(r.exercises.length).toBeGreaterThan(0)
+    expect(r.exercises[0].id).toBeTruthy()
+    expect(r.exercises[0].name).toMatch(/bench press/)
+    const legs = searchExercises.handler({ body_part: 'upper legs', equipment: 'body weight', limit: 50 })
+    expect(legs.exercises.every(e => e.body_part === 'upper legs' && /body weight/.test(e.equipment))).toBe(true)
+    expect(toolAllowed('search_exercises', { workouts: 'off', plans: 'view' })).toBe(true)
+    expect(toolAllowed('search_exercises', { workouts: 'view', plans: 'off' })).toBe(true)
+    expect(toolAllowed('search_exercises', { workouts: 'off', plans: 'off', bodyweight: 'view' })).toBe(false)
+  })
+})
+
+/* ---------- list_favourites (idea and first version by @mark-major in #1577) ---------- */
+
+describe('list_favourites', () => {
+  afterAll(() => { _seedStateForTests(S = freshState()) })
+  test('the starred exercises in star order, merges followed once, gone ones marked, own ones flagged', async () => {
+    const { listFavourites } = await import('../src/tools.js')
+    const { toolAllowed } = await import('../src/server.js')
+    _seedStateForTests(S = {
+      ...freshState(),
+      customEx: [{ id: 'c_band_row', n: 'band row at the door', bp: 'back', tg: 'lats', eq: 'band', custom: true }],
+      exMerged: { '0027': { into: '0025', at: 1 } },
+      favEx: ['0031', 'c_band_row', '0025', '0027', 'no-such-id', 42],
+    })
+    const r = listFavourites.handler({})
+    expect(r.exercises.map(e => e.id)).toEqual(['0031', 'c_band_row', '0025', 'no-such-id'])
+    expect(r.total).toBe(4)
+    expect(r.exercises[0]).toMatchObject({ id: '0031', name: exOr('0031').n, body_part: exOr('0031').bp })
+    expect(r.exercises[1]).toMatchObject({ name: 'band row at the door', own: true })
+    expect(r.exercises[3].missing).toBe(true)
+    expect(r.exercises[0].missing).toBeUndefined()
+    expect(toolAllowed('list_favourites', { workouts: 'view', plans: 'off' })).toBe(true)
+    expect(toolAllowed('list_favourites', { workouts: 'off', plans: 'view' })).toBe(true)
+    expect(toolAllowed('list_favourites', { workouts: 'off', plans: 'off', bodyweight: 'view' })).toBe(false)
+  })
+  test('nothing starred is an empty list, and no profile is the usual error', async () => {
+    const { listFavourites } = await import('../src/tools.js')
+    _seedStateForTests(S = { ...freshState(), favEx: undefined })
+    expect(listFavourites.handler({})).toEqual({ total: 0, exercises: [] })
+    _seedStateForTests(null)
+    expect(listFavourites.handler({})).toHaveProperty('error')
+  })
+})
+
+/* ---------- muscle_balance: a window of dates (#1099, the idea of @danpetrv's #1099) ---------- */
+
+describe('muscle_balance from/to', () => {
+  const iso = d => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0')
+  const daysAgo = n => iso(new Date(Date.now() - n * 86400000))
+  const seed = () => {
+    S.workouts = Array.from({ length: 20 }, (_, i) => ({ id: 'd' + i, d: daysAgo(i), entries: [{ id: '0025', sets: [{ done: true, w: 100, r: 5 }] }] }))
+    _seedStateForTests(S)
+  }
+  test('a past window counts its own whole days, both ends included', () => {
+    seed()
+    const r = call('muscle_balance', { from: daysAgo(13), to: daysAgo(7) })
+    expect(r.workouts_in_period).toBe(7)
+    expect(r).toMatchObject({ from: daysAgo(13), to: daysAgo(7), cutoff_iso: daysAgo(13) })
+    expect(r.period).toBeUndefined()
+    expect(r.worked.length).toBeGreaterThan(0)
+  })
+  test('from alone runs to today and agrees with period week; to alone has no lower bound', () => {
+    seed()
+    expect(call('muscle_balance', { from: daysAgo(6) }).workouts_in_period).toBe(call('muscle_balance', { period: 'week' }).workouts_in_period)
+    const upTo = call('muscle_balance', { to: daysAgo(10) })
+    expect(upTo.workouts_in_period).toBe(10)
+    expect(upTo.cutoff_iso).toBeNull()
+  })
+  test('the window is checked: one of period or dates, and from before to', () => {
+    seed()
+    expect(() => call('muscle_balance', {})).toThrow(/period/)
+    expect(() => call('muscle_balance', { period: 'week', from: daysAgo(3) })).toThrow(/not both/)
+    expect(() => call('muscle_balance', { from: daysAgo(1), to: daysAgo(3) })).toThrow(/after/)
+  })
+})
+
+/* ---------- get_measurements (#1205, the idea of @aleixalonso's #1205) ---------- */
+
+describe('get_measurements', () => {
+  const seed = () => {
+    S.customMeasurements = [{ id: 'cm1', name: 'Neck relaxed', unit: 'in' }, { id: 'cm2', name: 'Grip', unit: 'kg' }, { id: 'cm3', name: 'Sleep score', unit: 'none' }]
+    S.measurements = [
+      { d: '2026-07-01', waist: 86.4, bodyFat: 18.2, bpSys: 128, bpDia: 82, other: [{ id: 'cm1', name: 'Neck relaxed', value: 38.1, unit: 'in' }, { id: 'cm3', value: 7 }] },
+      { d: '2026-07-10', waist: 85.1, note: 'after the holidays', other: [{ id: 'cm2', value: 41.5, unit: 'kg' }] },
+      // A second row for the same day: one check-in, folded the way the screen folds it.
+      { d: '2026-07-10', chest: 101 },
+      { d: '2026-07-20', waist: 84.0, bodyFat: 17.5 },
+    ]
+    _seedStateForTests(S)
+  }
+  test('entries per day, units and labels per field, the change over the window', () => {
+    seed()
+    const r = call('get_measurements')
+    expect(r.count).toBe(3)
+    expect(r.entries.map(e => e.date)).toEqual(['2026-07-01', '2026-07-10', '2026-07-20'])
+    expect(r.entries[1]).toEqual({ date: '2026-07-10', values: { chest: 101, waist: 85.1, 'other:cm2': 41.5 }, note: 'after the holidays' })
+    expect(r.units).toMatchObject({ waist: 'cm', bodyFat: '%', bpSys: 'mmHg', 'other:cm1': 'cm', 'other:cm2': 'kg', 'other:cm3': null })
+    expect(r.labels).toMatchObject({ waist: 'Waist', bodyFat: 'Body fat', 'other:cm1': 'Neck relaxed' })
+    expect(r.change.waist).toEqual({ from: { date: '2026-07-01', value: 86.4 }, to: { date: '2026-07-20', value: 84 }, delta: -2.4 })
+    expect(r.change.bodyFat.delta).toBe(-0.7)
+    expect(r.change.chest).toBeUndefined()   // one reading is no change
+    expect(r.latest).toEqual({ date: '2026-07-20', values: { waist: 84, bodyFat: 17.5 } })
+    // Absent, not 0, where nothing was measured.
+    expect('bodyFat' in r.entries[1].values).toBe(false)
+  })
+  test('a window and a choice of fields, by key or by name', () => {
+    seed()
+    const r = call('get_measurements', { from: '2026-07-05', to: '2026-07-15', fields: ['waist', 'grip'] })
+    expect(r.entries).toEqual([{ date: '2026-07-10', values: { waist: 85.1, 'other:cm2': 41.5 }, note: 'after the holidays' }])
+    expect(r.fields).toEqual(['waist', 'other:cm2'])
+  })
+  test('nothing in the window says so; from after to is refused', () => {
+    seed()
+    expect(call('get_measurements', { from: '2099-01-01' })).toMatchObject({ count: 0, entries: [], latest: null, note: expect.any(String) })
+    expect(() => call('get_measurements', { from: '2026-07-10', to: '2026-07-01' })).toThrow(/after/)
+  })
+})
+
+/* ---------- notes and attached media (#1585) ---------- */
+
+describe('get_workout notes and attached media (#1585)', () => {
+  const ref = h => ({ kind: 'image', hash: h.repeat(32), mime: 'image/webp', size: 90000, width: 720, height: 960, at: 1 })
+  test('the session note, each exercise note with its pin, and a count of the photos', () => {
+    const w0 = S.workouts.find(w => (w.entries || []).length > 1)
+    w0.note = '  Gym was packed  '
+    w0.entries[0].note = 'Swapped for the plate-loaded row machine'
+    w0.entries[0].notePin = true
+    w0.entries[1].note = 'RIR 0'
+    delete w0.entries[1].notePin
+    w0.media = [ref('a1'), ref('c3'), ref('a1')]
+    _seedStateForTests(S)
+    const w = call('get_workout', { workout_id: w0.id })
+    expect(w.note).toBe('Gym was packed')
+    expect(w.entries[0]).toMatchObject({ note: 'Swapped for the plate-loaded row machine', note_pinned: true })
+    expect(w.entries[1].note).toBe('RIR 0')
+    expect('note_pinned' in w.entries[1]).toBe(false)
+    // The same file twice is one photo, as the app shows it; nothing to fetch it by.
+    expect(w.attached_media).toBe(2)
+    const json = JSON.stringify(w)
+    for (const leak of ['a1a1a1', 'c3c3c3', '"media"', 'image/webp']) expect(json).not.toContain(leak)
+  })
+  test('blank notes and no media add no fields', () => {
+    const w0 = S.workouts.find(w => (w.entries || []).length > 0)
+    w0.note = '   '
+    w0.entries[0].note = ''
+    w0.entries[0].notePin = true
+    delete w0.media
+    _seedStateForTests(S)
+    const w = call('get_workout', { workout_id: w0.id })
+    expect('note' in w).toBe(false)
+    expect('note' in w.entries[0]).toBe(false)
+    expect('note_pinned' in w.entries[0]).toBe(false)
+    expect('attached_media' in w).toBe(false)
+  })
+})
+
+/* ---------- heart rate and per-set timestamps (#1837) ---------- */
+
+describe('get_workout tick times and heart rate (#1837)', () => {
+  test('a set carries its tick time and reading; the session its window and hr', () => {
+    const w0 = S.workouts.find(w => (w.entries || []).some(e => (e.sets || []).length > 1))
+    const [s0, s1] = w0.entries[0].sets
+    s0.at = 1764885600000
+    s0.hr = { avg: 132.4, max: 151.6 }
+    delete s1.at; delete s1.hr
+    w0.start = 1764885000000
+    w0.end = 1764889200000
+    w0.hr = { avg: 118, max: 158, src: 'watch', n: 640 }
+    _seedStateForTests(S)
+    const w = call('get_workout', { workout_id: w0.id })
+    expect(w.entries[0].sets[0]).toMatchObject({ at: 1764885600000, hr: { avg: 132, max: 152 } })
+    expect('at' in w.entries[0].sets[1]).toBe(false)
+    expect('hr' in w.entries[0].sets[1]).toBe(false)
+    expect(w).toMatchObject({ started_at: 1764885000000, finished_at: 1764889200000, hr: { avg: 118, max: 158, src: 'watch', n: 640 } })
+  })
+  test('an implausible reading is dropped, as the app drops it', () => {
+    const w0 = S.workouts.find(w => (w.entries || []).some(e => (e.sets || []).length > 0))
+    w0.entries[0].sets[0].hr = { avg: 300, max: 310 }
+    w0.hr = { avg: 150, max: 120 }
+    _seedStateForTests(S)
+    const w = call('get_workout', { workout_id: w0.id })
+    expect('hr' in w.entries[0].sets[0]).toBe(false)
+    expect('hr' in w).toBe(false)
+  })
+})
+
+/* ---------- per side and bodyweight in get_routine (#1614) ---------- */
+
+describe('get_routine says per side and bodyweight (#1614)', () => {
+  test('a per-side slot reads as the total with the split, a bodyweight one as such', () => {
+    const cfg = S.routines[0].ex[0]
+    Object.assign(cfg, { mode: 'reps', sets: 3, reps: 24, repsMin: 16, side: true, bodyweight: true, weight: 10, inc: 2.5 })
+    delete cfg.pyramid
+    _seedStateForTests(S)
+    const ex = call('get_routine', { routine_id: S.routines[0].id }).exercises[0]
+    expect(ex).toMatchObject({ side: true, reps: 24, reps_min: 16, reps_per_side: 12, bodyweight: true, weight: 10, increment: 2.5 })
+    expect(ex.summary).toMatch(/side/)
+    delete cfg.side
+    cfg.bodyweight = false
+    _seedStateForTests(S)
+    const off = call('get_routine', { routine_id: S.routines[0].id }).exercises[0]
+    expect(off.side).toBeUndefined()
+    expect(off.bodyweight).toBe(false)
+  })
+})
+
+/* ---------- routine folders (#1740) ---------- */
+
+describe('list_routines and get_routine say the folder (#1740)', () => {
+  test('each routine\'s folder in Plan\'s spelling, and the folders in use', () => {
+    S.routines[0].folder = 'ABF'
+    if (S.routines[1]) S.routines[1].folder = ' abf '
+    if (S.routines[2]) S.routines[2].folder = ''
+    _seedStateForTests(S)
+    const list = call('list_routines')
+    expect(list.folders).toEqual(['ABF'])
+    expect(list.routines[0].folder).toBe('ABF')
+    if (S.routines[1]) expect(list.routines[1].folder).toBe('ABF')
+    if (S.routines[2]) expect(list.routines[2].folder).toBeNull()
+    expect(call('get_routine', { routine_id: S.routines[0].id }).folder).toBe('ABF')
+  })
+})
+
+/* ---------- warm-ups in get_routine (#1631) ---------- */
+
+describe('get_routine says a slot\'s warm-ups in the shape the routine tools take them (#1631)', () => {
+  test('own, auto, the older count, and the setting', () => {
+    const cfg = S.routines[0].ex[0]
+    Object.assign(cfg, { mode: 'reps', sets: 3, reps: 5, weight: 100, warmup: 'own', warmupRows: [{ wb: true, r: 10 }, { wp: 50, r: 5 }, { wp: 75, r: 3 }] })
+    delete cfg.pyramid
+    const read = () => { _seedStateForTests(S); return call('get_routine', { routine_id: S.routines[0].id }).exercises[0].warmups }
+    expect(read()).toEqual({ mode: 'own', sets: [{ bar: true, reps: 10 }, { percent: 50, reps: 5, about: 50 }, { percent: 75, reps: 3, about: 75 }], summary: 'Bar × 10 · 50% × 5 · 75% × 3' })
+    cfg.warmup = 'auto'
+    expect(read()).toEqual({ mode: 'auto' })
+    delete cfg.warmup; cfg.warmupRows = []; cfg.warmupSets = 2
+    expect(read()).toEqual({ mode: 'count', count: 2 })
+    delete cfg.warmupSets
+    expect(read().mode).toBe('setting')
+  })
+})
+
+describe('estimate_1rm: the profile\'s formula and the range (#823-#825)', () => {
+  test('follows the formula picked in Settings unless the call names one', () => {
+    S.oneRmFormula = 'brzycki'
+    _seedStateForTests(S)
+    const r = call('estimate_1rm', { exercise_id: LEG_PRESS_ID })
+    expect(r.formula).toBe('brzycki')
+    expect(r.best.est).toBeCloseTo(LEG_PRESS_BEST.brzycki, 1)
+    expect(call('estimate_1rm', { exercise_id: LEG_PRESS_ID, formula: 'epley' }).formula).toBe('epley')
+  })
+  test('takes every formula the app has, weighted included', () => {
+    const t = TOOLS.find(x => x.name === 'estimate_1rm')
+    for (const f of ['epley', 'brzycki', 'lombardi', 'oconner', 'mayhew', 'wathan', 'lander', 'weighted']) {
+      expect(z.object(t.schema).safeParse({ formula: f }).success).toBe(true)
+    }
+    expect(z.object(t.schema).safeParse({ formula: 'guess' }).success).toBe(false)
+    expect(call('estimate_1rm', { exercise_id: LEG_PRESS_ID, formula: 'weighted' }).best.est).toBeGreaterThan(0)
+  })
+  test('every estimate carries low and high around it', () => {
+    const one = call('estimate_1rm', { exercise_id: LEG_PRESS_ID })
+    expect(one.best.low).toBeLessThan(one.best.est)
+    expect(one.best.high).toBeGreaterThan(one.best.est)
+    for (const p of call('estimate_1rm', {}).pr_table) {
+      expect(p.low).toBeLessThanOrEqual(p.est)
+      expect(p.high).toBeGreaterThanOrEqual(p.est)
+      if (p.r === 1) expect([p.low, p.high]).toEqual([p.est, p.est])
     }
   })
 })

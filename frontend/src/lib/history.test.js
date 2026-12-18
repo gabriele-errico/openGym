@@ -1,7 +1,8 @@
 import { describe, it, expect } from 'vitest'
-import { nextTrainingDay, modeOf, isTimed, fmtSec, setLabel, defaultConfig, buildSets, freestyleConfig, exLine, workoutVolume, bestWeightFor, bestWeightForEntry, completedRepsOf, metricRowsForEntry, effortOf, stepEffort, capEffort, isBw, isPerSide, sideReps, repStep, cascadeWeight, insertWarmupRow, removeRowAt, workSetsDone, setsDone, setsDoneActive, setUnits, doneUnits, setUnitsTotal, pairAdjacent, unpairSuperset, supersetUnits, sessionSections, applyIntensifierPlan, pinnedNoteFor, exNoteFor, effectiveRoutineIds, effectiveRoutines, effectiveRoutineId, effectiveRoutine, lastEntryFor, entryExcluded, entryRoutineId, setsRepsOf } from './history.js'
-import { makeSideSet, setSideField, toggleSide, WEIGHT_ORIGIN_MANUAL } from './workout-model.js'
-import { EXDB } from './exercises.js'
+import { nextTrainingDay, modeOf, isTimed, fmtSec, setLabel, defaultConfig, pickedExerciseConfig, lastLoggedShape, buildSets, freestyleConfig, exLine, workoutVolume, bestWeightFor, bestWeightForEntry, completedRepsOf, metricRowsForEntry, effortOf, stepEffort, capEffort, isBw, isPerSide, sideReps, repStep, cascadeWeight, insertWarmupRow, makeWarmupAt, canBeWarmup, makeWorkAt, removeRowAt, removeLastSet, setSpanAt, workSetsDone, setsDone, setsDoneActive, setUnits, doneUnits, setUnitsTotal, pairAdjacent, unpairSuperset, supersetUnits, sessionSections, applyIntensifierPlan, pinnedNoteFor, exNoteFor, effectiveRoutineIds, effectiveRoutines, effectiveRoutineId, effectiveRoutine, lastEntryFor, entryExcluded, entryRoutineId, setsRepsOf, newExDefaultsOf, NEW_EX_DEFAULTS } from './history.ts'
+import { makeSideSet, setSideField, toggleSide, WEIGHT_ORIGIN_MANUAL } from './workout-model.ts'
+import { EXDB } from './exercises.ts'
+import { todayISO, isoOf } from './format.ts'
 
 // Real ids out of the shipped catalogue, so the body-part fallback is exercised for real.
 const CARDIO = EXDB.find(e => e.bp === 'cardio').id
@@ -76,6 +77,17 @@ describe('setLabel', () => {
     expect(setLabel(CARDIO, { sec: 45, w: 0 }, { mode: 'time' })).toBe('0:45')
   })
 
+  // QA 1.3.11: a custom exercise moved to Cardio after months of rep sets read its history as
+  // "0 min @ 0 km/h" next to the volume those sets still count. A target with no mode of its own
+  // follows the set's fields; one that names a mode still decides.
+  it('reads a rep set as reps when its exercise has become cardio since', () => {
+    expect(setLabel(CARDIO, { w: 50, r: 10 }, { sets: 3, reps: 10, weight: 50, bodyweight: false })).toBe('50×10')
+    // no target at all: the catalogue's cardio entry is body weight, so the load reads as added
+    expect(setLabel(CARDIO, { w: 50, r: 10 })).toBe('+50 × 10')
+    expect(setLabel(CARDIO, { min: 20, speed: 9, r: 0 }, { sets: 1 })).toBe('20 min @ 9 km/h')
+    expect(setLabel(CARDIO, { w: 50, r: 10 }, { mode: 'cardio' })).toBe('0 min @ 0 km/h')
+  })
+
   it('appends RIR when present, including a valid 0', () => {
     expect(setLabel(LIFT, { w: 60, r: 10, rir: 2 })).toBe('60×10 (RIR 2)')
     expect(setLabel(LIFT, { w: 60, r: 10, rir: 1.5 })).toBe('60×10 (RIR 1.5)')
@@ -123,18 +135,21 @@ describe('setLabel', () => {
 
   // A planned rest-pause set has no activation set: its bursts are the whole total. Raising the
   // total by hand put the difference in front, "60×2+6+3+2+1", a two-rep set nobody did.
-  it('reads a planned rest-pause set whose total was raised by hand as its plain total', () => {
+  it('reads a planned rest-pause set as its activation set and bursts, however the total was edited (#1252)', () => {
     const cfg = { id: LIFT, reps: 8, intensifier: { type: 'restpause', totalReps: 12, restSec: 15 } }
-    const [, work] = applyIntensifierPlan([{ w: 60, r: 8, done: false }], cfg)
-    expect(setLabel(LIFT, work, cfg)).toBe('60×6+3+2+1')
-    expect(setLabel(LIFT, { ...work, r: 14 }, cfg)).toBe('60×14')
+    const [work] = applyIntensifierPlan([{ w: 60, r: 8, done: false }], cfg)
+    expect(setLabel(LIFT, work, cfg)).toBe('60×8+6+3+2+1')
+    // two more reps in the activation set read there, since the row says it carries one
+    expect(setLabel(LIFT, { ...work, r: 22 }, cfg)).toBe('60×10+6+3+2+1')
     // a burst added live on top keeps the breakdown, since the total follows it
-    const added = { ...work, r: 13, clusters: [...work.clusters, { r: 1, restSec: 15 }] }
-    expect(setLabel(LIFT, added, cfg)).toBe('60×6+3+2+1+1')
+    const added = { ...work, r: 21, clusters: [...work.clusters, { r: 1, restSec: 15 }] }
+    expect(setLabel(LIFT, added, cfg)).toBe('60×8+6+3+2+1+1')
+    // a set planned before 1.4.6 (bursts alone, no activation set) still reads its plain total
+    const old = { w: 60, r: 12, type: 'restpause', clusters: [{ r: 6 }, { r: 3 }, { r: 2 }, { r: 1 }] }
+    expect(setLabel(LIFT, { ...old, r: 14 }, cfg)).toBe('60×14')
     // per side, each side is read the same way
-    const sided = applyIntensifierPlan([makeSideSet({ w: 20, r: 8, done: false })], { ...cfg, side: true })[1]
-    sided.sides.L = { ...sided.sides.L, r: sided.sides.L.r + 2 }
-    expect(setLabel(LIFT, sided, { ...cfg, side: true })).toBe('L 20×8 · R 20×3+2+1')
+    const sided = applyIntensifierPlan([makeSideSet({ w: 20, r: 8, done: false })], { ...cfg, side: true })[0]
+    expect(setLabel(LIFT, sided, { ...cfg, side: true })).toBe('L 20×4+3+2+1 · R 20×4+3+2+1')
     // an unplanned set with live bursts still shows its activation set first
     expect(setLabel(LIFT, { w: 60, r: 16, type: 'restpause', clusters: [{ r: 4 }, { r: 2 }] }, { id: LIFT, reps: 10 })).toBe('60×10+4+2')
   })
@@ -322,6 +337,70 @@ describe('defaultConfig', () => {
     expect(defaultConfig(BW, 'time')).toEqual({ sets: 3, sec: 45, weight: 0, mode: 'time', bodyweight: true })
     expect('bodyweight' in defaultConfig(LIFT)).toBe(false)
   })
+  it('starts a catalogue hold as a timed hold, and leaves how a saved entry reads alone', () => {
+    const PLANK = '0463'
+    expect(defaultConfig(PLANK)).toEqual({ sets: 3, sec: 45, weight: 0, mode: 'time', bodyweight: true })
+    expect(defaultConfig(PLANK, 'reps')).toMatchObject({ reps: 10, mode: 'reps' })
+    expect(modeOf({ id: PLANK })).toBe('reps')
+    expect(defaultConfig('0464').mode).toBe('reps') // a plank with a twist moves
+  })
+})
+
+describe('pickedExerciseConfig', () => {
+  it('starts a one-arm or one-leg exercise per side, ten reps a side', () => {
+    // 4837 dumbbell single arm bent over row, 1027 assisted single leg press
+    expect(pickedExerciseConfig('4837')).toMatchObject({ mode: 'reps', side: true, reps: 20 })
+    expect(isPerSide(pickedExerciseConfig('1027'))).toBe(true)
+    expect(pickedExerciseConfig('4837', 'time')).toMatchObject({ mode: 'time', side: true, sec: 45 })
+  })
+  it('leaves everything else as defaultConfig has it', () => {
+    expect(pickedExerciseConfig('1801')).toEqual(defaultConfig('1801'))   // one arm lat stretch
+    expect(pickedExerciseConfig('0667')).toEqual(defaultConfig('0667'))   // raise single leg push up
+    expect(pickedExerciseConfig(LIFT)).toEqual(defaultConfig(LIFT))
+    expect(pickedExerciseConfig(CARDIO)).toEqual(defaultConfig(CARDIO))
+  })
+  // Q10: the profile's own start, 2 × 8 instead of 3 × 10.
+  it('starts with the profile\'s own sets and reps when it picked some, cardio and saved targets aside', () => {
+    const S = { newExDefaults: { sets: 2, reps: 8, sec: 30 } }
+    expect(pickedExerciseConfig(LIFT, undefined, S)).toMatchObject({ mode: 'reps', sets: 2, reps: 8 })
+    expect(pickedExerciseConfig(LIFT, 'time', S)).toMatchObject({ mode: 'time', sets: 2, sec: 30 })
+    expect(pickedExerciseConfig('4837', undefined, S)).toMatchObject({ side: true, sets: 2, reps: 16 })   // 8 a side
+    expect(pickedExerciseConfig(CARDIO, undefined, S)).toEqual(defaultConfig(CARDIO))
+    expect(defaultConfig(LIFT)).toMatchObject({ sets: 3, reps: 10 })                                       // the base under saved targets stays
+    expect(pickedExerciseConfig(LIFT, undefined, {})).toEqual(defaultConfig(LIFT))
+  })
+  it('reads the pick defensively: clamped, rounded, the rest from 3 × 10', () => {
+    expect(newExDefaultsOf({})).toEqual(NEW_EX_DEFAULTS)
+    expect(newExDefaultsOf({ newExDefaults: { sets: 99, reps: 2.6, sec: 'x' } })).toEqual({ sets: 10, reps: 3, sec: 45 })
+    expect(newExDefaultsOf({ newExDefaults: { sets: 0, reps: -1, sec: 2 } })).toEqual(NEW_EX_DEFAULTS)
+    expect(newExDefaultsOf({ newExDefaults: 'nope' })).toEqual(NEW_EX_DEFAULTS)
+  })
+  it('keeps defaultConfig flat, so a saved target without the flag stays one row a set', () => {
+    expect('side' in defaultConfig('4837')).toBe(false)
+  })
+  it('starts the way the exercise was logged last time: a timed hold, per side, or both', () => {
+    const last = sets => ({ workouts: [{ d: '2026-01-01', entries: [{ id: LIFT, sets }] }] })
+    const held = last([{ sec: 40, done: true }, { sec: 30, done: true }])
+    expect(lastLoggedShape(held, LIFT)).toEqual({ time: true, side: false })
+    expect(pickedExerciseConfig(LIFT, undefined, held)).toEqual(defaultConfig(LIFT, 'time'))
+    const sided = last([1, 2].map(() => ({ ...makeSideSet({ w: 10, r: 16 }), done: true })))
+    expect(pickedExerciseConfig(LIFT, undefined, sided)).toMatchObject({ mode: 'reps', side: true, reps: 20 })
+    const both = last([{ sec: 30, done: true, sides: { L: { sec: 30 }, R: { sec: 30 } } }])
+    expect(pickedExerciseConfig(LIFT, undefined, both)).toMatchObject({ mode: 'time', side: true, sec: 45 })
+  })
+  it('reads only the work sets, and lets a named mode win', () => {
+    const S = { workouts: [{ d: '2026-01-01', entries: [{ id: LIFT, sets: [{ w: 20, r: 10, phase: 'warmup', warmup: true, done: true }, { sec: 40, done: true }] }] }] }
+    expect(lastLoggedShape(S, LIFT).time).toBe(true)
+    expect(pickedExerciseConfig(LIFT, 'reps', S)).toEqual(defaultConfig(LIFT, 'reps'))
+  })
+  it('changes nothing with no history, a rep history, or for cardio', () => {
+    expect(lastLoggedShape({ workouts: [] }, LIFT)).toEqual({ time: false, side: false })
+    const reps = { workouts: [{ d: '2026-01-01', entries: [{ id: LIFT, sets: [{ w: 60, r: 8, done: true }] }] }] }
+    expect(pickedExerciseConfig(LIFT, undefined, reps)).toEqual(defaultConfig(LIFT))
+    const run = { workouts: [{ d: '2026-01-01', entries: [{ id: CARDIO, sets: [{ sec: 600, done: true }] }] }] }
+    expect(pickedExerciseConfig(CARDIO, undefined, run)).toEqual(defaultConfig(CARDIO))
+    expect(pickedExerciseConfig('4837', undefined, reps)).toMatchObject({ side: true })   // one arm still per side
+  })
 })
 
 /* ---------- bodyweight and per side (issues #31/#32/#33) ---------- */
@@ -347,9 +426,12 @@ describe('sideReps', () => {
   })
 })
 
-describe('exLine — per side never reaches a timed hold', () => {
-  it('ignores a stale side flag on a hold, which has no reps to split', () => {
-    expect(exLine({ id: LIFT, sets: 3, sec: 45, mode: 'time', side: true }, 'kg')).toBe('3 × 0:45')
+describe('exLine — per side on a timed hold', () => {
+  it('reads "per side" rather than splitting a duration in half', () => {
+    expect(exLine({ id: LIFT, sets: 3, sec: 45, mode: 'time', side: true }, 'kg')).toBe('3 × 0:45 · per side')
+  })
+  it('leaves a plain hold untouched', () => {
+    expect(exLine({ id: LIFT, sets: 3, sec: 45, mode: 'time' }, 'kg')).toBe('3 × 0:45')
   })
 })
 
@@ -397,6 +479,31 @@ describe('exLine', () => {
     expect(exLine({ id: LIFT, sets: 3, reps: 16, repsMin: 12, side: true }, 'kg')).toBe('3 × 12–16 · 6–8/side')
     // A bottom at or above the top is not a range.
     expect(exLine({ id: LIFT, sets: 2, reps: 10, repsMin: 10 }, 'kg')).toBe('2 × 10')
+  })
+  describe('pyramid with a weight per set', () => {
+    const py = (extra = {}) => ({ id: LIFT, sets: 4, pyramid: [12, 10, 8, 6], weight: 40, ...extra })
+    it('reads the per-set weight, not the old flat one', () => {
+      expect(exLine(py({ pyramidWeight: [25, 25, 25, 25] }), 'kg')).toBe('12 · 10 · 8 · 6 · 25 kg')
+    })
+    it('reads differing weights as a sequence', () => {
+      expect(exLine(py({ pyramidWeight: [20, 22.5, 25, 27.5] }), 'kg')).toBe('12 · 10 · 8 · 6 · 20 → 22.5 → 25 → 27.5 kg')
+    })
+    it('shows a dash for a set planned at 0', () => {
+      expect(exLine(py({ pyramidWeight: [25, 25, 0, 20] }), 'kg')).toBe('12 · 10 · 8 · 6 · 25 → 25 → – → 20 kg')
+    })
+    it('keeps the flat weight when no set has one', () => {
+      expect(exLine(py(), 'kg')).toBe('12 · 10 · 8 · 6 · 40 kg')
+      expect(exLine(py({ pyramidWeight: [0, 0, 0, 0] }), 'kg')).toBe('12 · 10 · 8 · 6 · 40 kg')
+    })
+    it('keeps the Max label', () => {
+      expect(exLine({ id: LIFT, sets: 3, pyramid: [12, 10, 'max'], pyramidWeight: [25, 25, 25] }, 'kg')).toBe('12 · 10 · Max · 25 kg')
+    })
+    it('prints the unit it is given', () => {
+      expect(exLine(py({ pyramidWeight: [55, 55, 60, 60] }), 'lb')).toBe('12 · 10 · 8 · 6 · 55 → 55 → 60 → 60 lb')
+    })
+    it('leaves a flat exercise and back-off sets alone', () => {
+      expect(exLine({ id: LIFT, sets: 3, reps: 10, weight: 30 }, 'kg')).toBe('3 × 10 · 30 kg')
+    })
   })
   it('gives the sets and reps alone for the workout card', () => {
     expect(setsRepsOf({ id: LIFT, sets: 2, reps: 10, weight: 60 })).toBe('2 × 10')
@@ -454,6 +561,37 @@ describe('freestyleConfig', () => {
     expect(rows.map(r => r.w)).toEqual([50, 75, 87.5, 100, 100])
     expect(rows.slice(0, 3).every(r => r.phase === 'warmup')).toBe(true)
     expect(rows.slice(3).every(r => r.phase === undefined)).toBe(true)
+  })
+
+  // A 55 lb bench used to get warm-ups at 25 and 40 lb, lighter than the 45 lb bar it is done
+  // with. A barbell rung never goes under the bar; everything without a bar ramps as before.
+  it('never ramps a barbell warm-up below the bar it is done with', () => {
+    const S = { unit: 'lb', exWeights: {}, workouts: [] }
+    const bench = { id: '0025', mode: 'reps', sets: 3, reps: 10, weight: 55, warmupSets: 1 }
+    expect(buildSets(S, bench, { step: 5 }).map(r => r.w)).toEqual([45, 55, 55, 55])
+    // two rungs from the bar: 45, then half the gap left
+    expect(buildSets(S, { ...bench, warmupSets: 2 }, { step: 5 }).map(r => r.w).slice(0, 2)).toEqual([45, 50])
+    // heavy lifts ramp exactly as before: every rung is above the bar anyway
+    expect(buildSets(S, { ...bench, weight: 135, warmupSets: 3 }, { step: 5 }).map(r => r.w).slice(0, 3)).toEqual([65, 100, 115])
+    // the athlete's own bar weight wins, and "no bar" (0) floors nothing
+    expect(buildSets({ ...S, barWeights: { '0025': 35 } }, bench, { step: 5 })[0].w).toBe(35)
+    expect(buildSets({ ...S, barWeights: { '0025': 0 } }, bench, { step: 5 })[0].w).toBe(25)
+    // a bar heavier than the work weight still never makes a warm-up heavier than the work set
+    expect(buildSets({ ...S, barWeights: { '0025': 65 } }, bench, { step: 5 })[0].w).toBe(55)
+    // a dumbbell lift has no bar: half, as always
+    expect(buildSets(S, { id: '0289', mode: 'reps', sets: 1, reps: 10, weight: 50, warmupSets: 1 }, { step: 5 })[0].w).toBe(25)
+    // the in-session button takes the same floor
+    const rows = [{ w: 55, r: 10, done: false }]
+    expect(insertWarmupRow(rows, 'reps', bench, 5, 45)[0].w).toBe(45)
+    expect(insertWarmupRow(rows, 'reps', bench, 5)[0].w).toBe(25)
+  })
+
+  it('an added warm-up on an assistance machine gives more help, ramping down to the work weight', () => {
+    // 0017 assisted pull-up: 40 (1.5 × 25 rounded up to the step), then halfway down to 35
+    const rows = [{ w: 25, r: 10, done: false }]
+    const one = insertWarmupRow(rows, 'reps', { id: '0017' }, 5)
+    expect(one[0].w).toBe(40)
+    expect(insertWarmupRow(one, 'reps', { id: '0017' }, 5)[1].w).toBe(35)
   })
 
   it('caps the planned warm-ups and ignores nonsense values', () => {
@@ -515,6 +653,93 @@ describe('freestyleConfig', () => {
     const cfg = freestyleConfig(emptyS, { id: LIFT, mode: 'reps', sets: 3, reps: 10, weight: 50 })
     expect(cfg).toEqual({ id: LIFT, mode: 'reps', sets: 3, reps: 10, weight: 50 })
   })
+
+  it('does not double set counts on per-side timed holds across freestyle sessions', () => {
+    const firstCfg = { id: LIFT, mode: 'time', sets: 2, sec: 30, weight: 0, side: true }
+    const firstRows = buildSets(emptyS, firstCfg).map(r => ({ ...r, done: true }))
+    expect(firstRows).toHaveLength(4)
+
+    const S1 = {
+      exWeights: {},
+      workouts: [{
+        d: '2026-01-04',
+        entries: [{ id: LIFT, target: firstCfg, sets: firstRows }],
+      }],
+    }
+    const nextCfg = freestyleConfig(S1, { id: LIFT, mode: 'time', sets: 3, sec: 45, weight: 0 })
+    expect(nextCfg.sets).toBe(2)
+    const nextRows = buildSets(S1, nextCfg)
+    expect(nextRows).toHaveLength(4)
+    expect(nextRows.map(r => r.side)).toEqual(['L', 'R', 'L', 'R'])
+  })
+
+  it('counts each pair with at least one completed side in per-side timed holds', () => {
+    const firstCfg = { id: LIFT, mode: 'time', sets: 2, sec: 30, weight: 0, side: true }
+    const rows = buildSets(emptyS, firstCfg)
+    rows[0].done = true
+    rows[3].done = true
+    const S1 = {
+      exWeights: {},
+      workouts: [{
+        d: '2026-01-04',
+        entries: [{ id: LIFT, target: firstCfg, sets: rows }],
+      }],
+    }
+    const nextCfg = freestyleConfig(S1, { id: LIFT, mode: 'time', sets: 3, sec: 45, weight: 0 })
+    expect(nextCfg.sets).toBe(2)
+  })
+
+  it('counts compacted unmatched sides separately so freestyleConfig rebuilds the original pair count', () => {
+    const firstCfg = { id: LIFT, mode: 'time', sets: 2, sec: 30, weight: 0, side: true }
+    const compacted = [
+      { sec: 30, w: 0, side: 'L', done: true },
+      { sec: 30, w: 0, side: 'L', done: true },
+    ]
+    const S1 = {
+      exWeights: {},
+      workouts: [{
+        d: '2026-01-04',
+        entries: [{ id: LIFT, target: firstCfg, sets: compacted }],
+      }],
+    }
+    const nextCfg = freestyleConfig(S1, { id: LIFT, mode: 'time', sets: 3, sec: 45, weight: 0 })
+    expect(nextCfg.sets).toBe(2)
+    expect(buildSets(S1, nextCfg).map(r => r.side)).toEqual(['L', 'R', 'L', 'R'])
+
+    const mixed = {
+      exWeights: {},
+      workouts: [{
+        d: '2026-01-04',
+        entries: [{
+          id: LIFT,
+          target: firstCfg,
+          sets: [
+            { sec: 30, w: 0, side: 'R', done: true },
+            { sec: 30, w: 0, side: 'L', done: true },
+          ],
+        }],
+      }],
+    }
+    expect(freestyleConfig(mixed, { id: LIFT, mode: 'time', sets: 3, sec: 45, weight: 0 }).sets).toBe(2)
+  })
+
+  it('keeps planned set count and unsided shape when a one-limb timed session had no side flag', () => {
+    const ONE_ARM = '4837'
+    const S1 = {
+      exWeights: {},
+      workouts: [{
+        d: '2026-01-04',
+        entries: [{
+          id: ONE_ARM,
+          target: { mode: 'time', sets: 2, sec: 30, weight: 0 },
+          sets: [{ sec: 30, w: 0, done: true }, { sec: 30, w: 0, done: true }],
+        }],
+      }],
+    }
+    const seed = freestyleConfig(S1, { id: ONE_ARM, mode: 'time', sets: 3, sec: 45, weight: 0, side: true })
+    expect(seed.side).toBeUndefined()
+    expect(seed.sets).toBe(2)
+  })
 })
 
 describe('buildSets', () => {
@@ -526,6 +751,22 @@ describe('buildSets', () => {
   it('builds timed sets, carrying the planned duration and load', () => {
     expect(buildSets(emptyS, { id: LIFT, mode: 'time', sets: 2, sec: 60, weight: 20 }))
       .toEqual([{ sec: 60, w: 20, done: false }, { sec: 60, w: 20, done: false }])
+  })
+
+  it('doubles a per-side timed hold — once on each side, full duration both times', () => {
+    expect(buildSets(emptyS, { id: LIFT, mode: 'time', sets: 2, sec: 30, weight: 0, side: true }))
+      .toEqual([
+        { sec: 30, w: 0, done: false, side: 'L' }, { sec: 30, w: 0, done: false, side: 'R' },
+        { sec: 30, w: 0, done: false, side: 'L' }, { sec: 30, w: 0, done: false, side: 'R' },
+      ])
+  })
+
+  it('carries a per-side timed hold forward by row, L and R each keeping their own history', () => {
+    const S = { exWeights: {}, workouts: [{ d: '2026-01-01', entries: [{ id: LIFT, target: { mode: 'time', side: true }, sets: [
+      { sec: 40, w: 5, done: true, side: 'L' }, { sec: 35, w: 5, done: true, side: 'R' },
+    ] }] }] }
+    expect(buildSets(S, { id: LIFT, mode: 'time', sets: 1, sec: 30, weight: 0, side: true }))
+      .toEqual([{ sec: 40, w: 5, done: false, side: 'L' }, { sec: 35, w: 5, done: false, side: 'R' }])
   })
 
   it('builds cardio sets unchanged', () => {
@@ -673,6 +914,21 @@ describe('buildSets', () => {
 })
 
 describe('applyIntensifierPlan', () => {
+  // Reddit: "dropsets only on the last set, applied in the plan".
+  it("drops on the last work set only with on: 'last', warm-ups and earlier sets straight", () => {
+    const sets = [{ w: 40, r: 8, done: false, phase: 'warmup' }, { w: 100, r: 8, done: false }, { w: 100, r: 8, done: false }, { w: 100, r: 8, done: false }]
+    const out = applyIntensifierPlan(sets, { intensifier: { type: 'dropset', count: 2, pct: 20, on: 'last' } })
+    expect(out.slice(0, 3)).toEqual(sets.slice(0, 3))
+    expect(out[3]).toEqual({ w: 100, r: 8, done: false, type: 'dropset', drops: [{ w: 80, r: 8 }, { w: 64, r: 8 }] })
+  })
+
+  it("a per-side last set drops on both sides with on: 'last'", () => {
+    const out = applyIntensifierPlan([makeSideSet({ w: 20, r: 8, done: false }), makeSideSet({ w: 20, r: 8, done: false })], { side: true, intensifier: { type: 'dropset', count: 1, pct: 25, on: 'last' } })
+    expect(out[0].sides.L.drops).toBeUndefined()
+    expect(out[1].sides.L.drops).toEqual([{ w: 15, r: 4 }])
+    expect(out[1].sides.R.drops).toEqual([{ w: 15, r: 4 }])
+  })
+
   it('pre-fills every work row with a chain of drops, each pct% lighter than the one before', () => {
     const sets = [{ w: 100, r: 8, done: false }, { w: 100, r: 8, done: false }]
     const out = applyIntensifierPlan(sets, { intensifier: { type: 'dropset', count: 2, pct: 20 } })
@@ -682,28 +938,29 @@ describe('applyIntensifierPlan', () => {
     ])
   })
 
-  it('collapses rest-pause to exactly two rows regardless of how many sets were configured: a warm-up at the exercise\'s own reps, then one work set whose own reps ARE the total', () => {
+  // #1252: the activation set used to be a row of its own marked warm-up, out of volume,
+  // records and progression. It is the start of the one work row now.
+  it('collapses rest-pause to one work row regardless of how many sets were configured: the activation set at the exercise\'s own reps, then the bursts, all in its own r', () => {
     const sets = [{ w: 60, r: 8, done: false }, { w: 60, r: 8, done: false }, { w: 60, r: 8, done: false }]
     const out = applyIntensifierPlan(sets, { reps: 8, intensifier: { type: 'restpause', totalReps: 12, restSec: 15 } })
     expect(out).toEqual([
-      { w: 60, r: 8, done: false, phase: 'warmup' },
-      { w: 60, r: 12, done: false, type: 'restpause', clusters: [{ r: 6, restSec: 15 }, { r: 3, restSec: 15 }, { r: 2, restSec: 15 }, { r: 1, restSec: 15 }] },
+      { w: 60, r: 20, done: false, type: 'restpause', act: true, clusters: [{ r: 6, restSec: 15 }, { r: 3, restSec: 15 }, { r: 2, restSec: 15 }, { r: 1, restSec: 15 }] },
     ])
-    // the full breakdown always sums back to the row's own r — no reps missing, none double-counted
-    expect(out[1].clusters.reduce((sum, c) => sum + c.r, 0)).toBe(out[1].r)
+    // the bursts are the rest-pause reps; what they leave over in r is the activation set
+    expect(out[0].r - out[0].clusters.reduce((sum, c) => sum + c.r, 0)).toBe(8)
   })
 
-  it('the warm-up reps come from the exercise\'s own configured reps, not the rest-pause total', () => {
+  it('the activation set\'s reps come from the exercise\'s own configured reps, not the rest-pause total', () => {
     const sets = [{ w: 60, r: 8, done: false }]
     const out = applyIntensifierPlan(sets, { reps: 5, intensifier: { type: 'restpause', totalReps: 20, restSec: 15 } })
-    expect(out[0]).toEqual({ w: 60, r: 5, done: false, phase: 'warmup' })
+    expect(out[0].r).toBe(25)
   })
 
-  it('carries the prescribed weight from the built sets onto both new rows', () => {
+  it('carries the prescribed weight from the built sets onto the row', () => {
     const sets = [{ w: 82.5, r: 8, done: false }]
     const out = applyIntensifierPlan(sets, { reps: 8, intensifier: { type: 'restpause', totalReps: 4, restSec: 15 } })
+    expect(out).toHaveLength(1)
     expect(out[0].w).toBe(82.5)
-    expect(out[1].w).toBe(82.5)
   })
 
   it('never touches a warm-up row', () => {
@@ -878,46 +1135,6 @@ describe('sessionSections', () => {
   })
 })
 
-describe('superset editing', () => {
-  it('pairs adjacent entries without mutating the source and keeps the display units contiguous', () => {
-    const entries = [{ id: 'a' }, { id: 'b' }, { id: 'c' }]
-    const paired = pairAdjacent(entries, 1, 2, 'sg-new')
-
-    expect(paired).toEqual([{ id: 'a' }, { id: 'b', sg: 'sg-new' }, { id: 'c', sg: 'sg-new' }])
-    expect(entries).toEqual([{ id: 'a' }, { id: 'b' }, { id: 'c' }])
-    expect(supersetUnits(paired)).toEqual([[0], [1, 2]])
-  })
-
-  it('merges both contiguous groups when their boundary entries are paired', () => {
-    const entries = [
-      { id: 'a', sg: 'left' }, { id: 'b', sg: 'left' },
-      { id: 'c', sg: 'right' }, { id: 'd', sg: 'right' }
-    ]
-    const merged = pairAdjacent(entries, 1, 2)
-
-    expect(merged.map(e => e.sg)).toEqual(['left', 'left', 'left', 'left'])
-    expect(entries.map(e => e.sg)).toEqual(['left', 'left', 'right', 'right'])
-  })
-
-  it('unpairs one entry and removes sg values left without an adjacent partner', () => {
-    const entries = [
-      { id: 'a', sg: 'group' }, { id: 'b', sg: 'group' }, { id: 'c', sg: 'group' },
-      { id: 'd', sg: 'orphan' }
-    ]
-    const unpaired = unpairSuperset(entries, 1)
-
-    expect(unpaired).toEqual([{ id: 'a' }, { id: 'b' }, { id: 'c' }, { id: 'd' }])
-    expect(entries.map(e => e.sg)).toEqual(['group', 'group', 'group', 'orphan'])
-  })
-
-  it('rejects a non-adjacent pairing request', () => {
-    const entries = [{ id: 'a' }, { id: 'b' }, { id: 'c' }]
-
-    expect(() => pairAdjacent(entries, 0, 2, 'sg-invalid')).toThrow(/adjacent/)
-    expect(entries).toEqual([{ id: 'a' }, { id: 'b' }, { id: 'c' }])
-  })
-})
-
 
 describe('session row helpers', () => {
   it('cascadeWeight propagates to same-flag undone rows and never rewrites done sets', () => {
@@ -933,6 +1150,59 @@ describe('session row helpers', () => {
     expect(next[3].w).toBe(62.5)           // same flag (work), undone
     expect(next[4].w).toBe(62.5)           // same flag (work), undone
     expect(next[1].w).toBe(20)             // different flag (warm-up) untouched
+  })
+
+  // Editing warm-up 1 of an incline bench ramp used to copy the new load onto the later
+  // warm-ups, so each one had to be put back by hand. Each rung keeps its own load.
+  it('cascadeWeight leaves the later warm-up rungs on their ramp loads', () => {
+    const S = { unit: 'lb', exWeights: {}, workouts: [] }
+    const rows = buildSets(S, { id: '0047', mode: 'reps', sets: 4, reps: 8, weight: 125, warmupSets: 3 }, { step: 5 })
+    expect(rows.map(r => r.w)).toEqual([60, 90, 105, 125, 125, 125, 125])
+    const next = cascadeWeight(rows, 0, 70)   // the caller writes the edited row itself
+    expect(next.map(r => r.w)).toEqual([60, 90, 105, 125, 125, 125, 125])
+    const later = cascadeWeight(rows, 1, 100)
+    expect(later.map(r => r.w)).toEqual([60, 90, 105, 125, 125, 125, 125])
+    // a work-set edit still carries through the work sets and never reaches back into the ramp
+    expect(cascadeWeight(rows, 3, 130).map(r => r.w)).toEqual([60, 90, 105, 125, 130, 130, 130])
+  })
+
+  it('cascadeWeight leaves later one-side warm-up rungs alone too', () => {
+    const rows = [
+      { ...makeSideSet({ w: 10, r: 16 }), phase: 'warmup' },
+      { ...makeSideSet({ w: 15, r: 16 }), phase: 'warmup' },
+      makeSideSet({ w: 25, r: 16 }),
+    ]
+    const next = cascadeWeight(rows, 0, 5, 'L')
+    expect(next[1].sides.L.w).toBe(15)
+    expect(next[1].sides.R.w).toBe(15)
+    expect(next[2].sides.L.w).toBe(25)
+  })
+
+  // #1166: 70/85/100/110 with set 2 changed to 95 became 70/95/95/95. A later set that still
+  // held the old weight follows; one with a load of its own keeps it.
+  it('cascadeWeight with the old weight leaves a pyramid\'s own loads alone', () => {
+    const rows = [70, 95, 100, 110].map(w => ({ w, r: 8, done: false }))
+    expect(cascadeWeight(rows, 1, 95, undefined, 0, { prev: 85 }).map(r => r.w)).toEqual([70, 95, 100, 110])
+    const flat = [62.5, 60, 60].map(w => ({ w, r: 5, done: false }))
+    expect(cascadeWeight(flat, 0, 62.5, undefined, 0, { prev: 60 }).map(r => r.w)).toEqual([62.5, 62.5, 62.5])
+    const mixed = [65, 60, 70, 60].map(w => ({ w, r: 5, done: false }))
+    expect(cascadeWeight(mixed, 0, 65, undefined, 0, { prev: 60 }).map(r => r.w)).toEqual([65, 65, 70, 65])
+    // typed one key at a time: cleared, then a new number, still carries through
+    const cleared = cascadeWeight([{ r: 5 }, { w: 60, r: 5 }], 0, null, undefined, 0, { prev: 60 })
+    expect('w' in cleared[1]).toBe(false)
+    expect(cascadeWeight([{ w: 7, r: 5 }, { r: 5 }], 0, 7, undefined, 0, { prev: undefined }).map(r => r.w)).toEqual([7, 7])
+  })
+
+  it('cascadeWeight with the old weight, per side: only the limb that held it follows', () => {
+    const a = makeSideSet({ w: 20, r: 8 }), b = makeSideSet({ w: 20, r: 8 })
+    b.sides.L = { ...b.sides.L, w: 22.5 }
+    const rows = [a, b]
+    rows[0] = { ...a, sides: { ...a.sides, L: { ...a.sides.L, w: 25 } } }
+    const next = cascadeWeight(rows, 0, 25, 'L', 0, { prev: 20 })
+    expect(next[1].sides.L.w).toBe(22.5)
+    const both = cascadeWeight([rows[0], makeSideSet({ w: 20, r: 8 })], 0, 25, 'L', 0, { prev: 20 })
+    expect(both[1].sides.L.w).toBe(25)
+    expect(both[1].sides.R.w).toBe(20)
   })
 
   it('cascadeWeight deleting the weight removes the key from following undone rows only', () => {
@@ -1039,14 +1309,14 @@ describe('warm-up rows identified by phase alone', () => {
     expect(workSetsDone({ entries: [{ sets: [imported, work] }] })).toBe(1)
   })
 
-  it('cascadeWeight keeps phase-only warm-ups in their own lane', () => {
+  it('cascadeWeight treats a phase-only warm-up as a warm-up: the edit stays on its row', () => {
     const rows = [
       { w: 40, r: 10, phase: 'warmup' },
       { w: 45, r: 10, phase: 'warmup' },
       { w: 100, r: 5 },
     ]
     const next = cascadeWeight(rows, 0, 50)
-    expect(next[1].w).toBe(50)
+    expect(next[1].w).toBe(45)
     expect(next[2].w).toBe(100)
   })
 })
@@ -1099,6 +1369,17 @@ describe('nextTrainingDay', () => {
     const off = base({ week: { 3: 'r1', 5: 'r2' }, dayPlan: { '2026-08-19': 'rest' } })
     expect(nextTrainingDay(off, TUE)).toMatchObject({ weekday: 5 })
   })
+
+  it('finds a coach week waiting on its start day (lib/queue.js)', () => {
+    // effectiveRoutineIds defaults `today` to the clock, so this one case is pinned relative
+    // to the real today: a queue that starts in three days is found three days out.
+    const today = todayISO()
+    const d = new Date(today + 'T12:00:00'); d.setDate(d.getDate() + 3)
+    const startsOn = isoOf(d)
+    const S = base({ workouts: [], queue: { ids: ['r2'], since: Date.now(), startsOn, label: 'W2' } })
+    expect(nextTrainingDay(S, today)).toMatchObject({ iso: startsOn })
+    expect(nextTrainingDay(S, today).routine.name).toBe('B')
+  })
 })
 
 describe('pinnedNoteFor', () => {
@@ -1119,6 +1400,18 @@ describe('pinnedNoteFor', () => {
     expect(pinnedNoteFor({ workouts: [{ d: '2026-08-08', entries: [{ id: '0025', note: 'diary' }] }] }, '0025')).toBeNull()
   })
 
+  it('skips the workout being edited, whose note the editor already shows', () => {
+    const ws = [
+      { id: 'w1', d: '2026-08-01', entries: [{ id: '0025', note: 'older pin', notePin: true }] },
+      { id: 'w2', d: '2026-08-15', entries: [{ id: '0025', note: 'its own pin', notePin: true }] },
+    ]
+    expect(pinnedNoteFor({ workouts: ws, active: { editingWorkoutId: 'w2' } }, '0025')).toEqual({ note: 'older pin', d: '2026-08-01' })
+    expect(pinnedNoteFor({ workouts: ws, active: { editingWorkoutId: 'w1' } }, '0025')).toEqual({ note: 'its own pin', d: '2026-08-15' })
+    // a workout logged before ids is keyed by day and start
+    const legacy = [{ d: '2026-08-15', start: 1000, entries: [{ id: '0025', note: 'its own pin', notePin: true }] }]
+    expect(pinnedNoteFor({ workouts: legacy, active: { editingWorkoutId: '2026-08-15|1000' } }, '0025')).toBeNull()
+  })
+
   it('is null for an exercise with no notes, and safe on empty state', () => {
     expect(pinnedNoteFor(S, '9999')).toBeNull()
     expect(pinnedNoteFor({}, '0025')).toBeNull()
@@ -1130,56 +1423,6 @@ describe('exNoteFor', () => {
     expect(exNoteFor({ exNotes: { '0025': ' seat 4, pin 7 ' } }, '0025')).toBe('seat 4, pin 7')
     expect(exNoteFor({ exNotes: { '0025': '   ' } }, '0025')).toBeNull()
     expect(exNoteFor({}, '0025')).toBeNull()
-  })
-})
-
-describe('nextTrainingDay', () => {
-  // 2026-08-18 is a Tuesday; the week map is keyed by getDay(), so 0 is Sunday.
-  const TUE = '2026-08-18'
-  const base = (over = {}) => ({
-    dayPlan: {},
-    routines: [{ id: 'r1', name: 'A', ex: [{ id: '0001' }] }, { id: 'r2', name: 'B', ex: [{ id: '0002' }] }],
-    week: {},
-    ...over
-  })
-
-  it('finds the next scheduled day and names its routine', () => {
-    const S = base({ week: { 4: 'r2' } })                 // Thursday
-    expect(nextTrainingDay(S, TUE)).toMatchObject({ iso: '2026-08-20', weekday: 4 })
-    expect(nextTrainingDay(S, TUE).routine.name).toBe('B')
-  })
-
-  it('looks forward only — today itself is never the answer', () => {
-    // Only Tuesday is scheduled and today is Tuesday, so the next one is a week out. (The UI
-    // cannot reach this: a day with a session takes the other branch and never asks.)
-    const S = base({ week: { 2: 'r1' } })
-    expect(nextTrainingDay(S, TUE)).toMatchObject({ iso: '2026-08-25', weekday: 2 })
-  })
-
-  it('wraps around the end of the week', () => {
-    const S = base({ week: { 1: 'r1' } })                 // Monday, six days on
-    expect(nextTrainingDay(S, TUE)).toMatchObject({ iso: '2026-08-24', weekday: 1 })
-  })
-
-  it('is null when every day is rest', () => {
-    expect(nextTrainingDay(base(), TUE)).toBeNull()
-  })
-
-  it('skips a day whose routine no longer exists', () => {
-    const S = base({ week: { 3: 'gone', 5: 'r1' } })
-    expect(nextTrainingDay(S, TUE)).toMatchObject({ iso: '2026-08-21', weekday: 5 })
-  })
-
-  it('skips a routine with no exercises — starting it would open an empty session', () => {
-    const S = base({ routines: [{ id: 'r1', name: 'A', ex: [] }, { id: 'r2', name: 'B', ex: [{ id: '1' }] }], week: { 3: 'r1', 5: 'r2' } })
-    expect(nextTrainingDay(S, TUE)).toMatchObject({ weekday: 5 })
-  })
-
-  it('respects a per-date override in both directions', () => {
-    const moved = base({ week: {}, dayPlan: { '2026-08-19': 'r1' } })
-    expect(nextTrainingDay(moved, TUE)).toMatchObject({ iso: '2026-08-19' })
-    const off = base({ week: { 3: 'r1', 5: 'r2' }, dayPlan: { '2026-08-19': 'rest' } })
-    expect(nextTrainingDay(off, TUE)).toMatchObject({ weekday: 5 })
   })
 })
 
@@ -1281,6 +1524,121 @@ describe('effectiveRoutineIds / effectiveRoutines', () => {
     expect(effectiveRoutine(S({ 3: ['r1', 'r2'] }), ISO).name).toBe('A')
     expect(effectiveRoutineId(S({}), ISO)).toBe(null)
     expect(effectiveRoutine(S({}), ISO)).toBe(null)
+  })
+})
+
+// ---- coach queue: the week's sessions in order, the first undone one is today's (lib/queue.js) ----
+describe('effectiveRoutineIds — coach queue', () => {
+  const routines = [
+    { id: 'd1', name: 'US W1 D1', ex: [{ id: '1' }] }, { id: 'd2', name: 'US W1 D2', ex: [{ id: '1' }] },
+    { id: 'own', name: 'Core', ex: [{ id: '2' }] },
+  ]
+  const TODAY = '2026-09-09'                     // a Wednesday → getDay() 3
+  const SINCE = Date.parse('2026-09-07T08:00:00')
+  const S = (over = {}) => ({
+    routines, week: {}, dayPlan: {}, workouts: [],
+    queue: { ids: ['d1', 'd2'], since: SINCE, startsOn: '2026-09-07', label: 'US W1' },
+    ...over,
+  })
+  const done = id => ({ id: 'w' + id, d: '2026-09-08', start: SINCE + 3600000, routineIds: [id], routineId: id, name: routines.find(r => r.id === id).name })
+
+  it('today gets the first undone session; other days get nothing from the queue', () => {
+    expect(effectiveRoutineIds(S(), TODAY, TODAY)).toEqual(['d1'])
+    expect(effectiveRoutineIds(S(), '2026-09-10', TODAY)).toEqual([])
+    expect(effectiveRoutineIds(S({ workouts: [done('d1')] }), TODAY, TODAY)).toEqual(['d2'])
+  })
+
+  it('before startsOn the session sits on that day, not on today', () => {
+    const s = S({ queue: { ...S().queue, startsOn: '2026-09-14' } })
+    expect(effectiveRoutineIds(s, TODAY, TODAY)).toEqual([])
+    expect(effectiveRoutineIds(s, '2026-09-14', TODAY)).toEqual(['d1'])
+  })
+
+  it('a complete week hands the day back to the weekday plan', () => {
+    const s = S({ workouts: [done('d1'), done('d2')], week: { 3: ['own'] } })
+    expect(effectiveRoutineIds(s, TODAY, TODAY)).toEqual(['own'])
+    expect(effectiveRoutineIds(S({ workouts: [done('d1'), done('d2')] }), TODAY, TODAY)).toEqual([])
+  })
+
+  it('a per-date override still wins over the queue', () => {
+    expect(effectiveRoutineIds(S({ dayPlan: { [TODAY]: 'rest' } }), TODAY, TODAY)).toEqual([])
+    expect(effectiveRoutineIds(S({ dayPlan: { [TODAY]: 'own' } }), TODAY, TODAY)).toEqual(['own'])
+  })
+
+  it('own routines on the weekday ride along behind the session', () => {
+    expect(effectiveRoutineIds(S({ week: { 3: ['own'] } }), TODAY, TODAY)).toEqual(['d1', 'own'])
+  })
+
+  it('legacy coach weekday pointers are hidden behind the queue', () => {
+    expect(effectiveRoutineIds(S({ week: { 3: ['d2', 'own'] } }), TODAY, TODAY)).toEqual(['d1', 'own'])
+    expect(effectiveRoutineIds(S({ week: { 3: 'd1' } }), TODAY, TODAY)).toEqual(['d1'])
+  })
+
+  it('a rotation: the old weekday plan of its routines is on no day, running or resting (#1913)', () => {
+    const s = S({
+      week: { 1: ['d2'], 3: ['d2', 'own'] }, scheduleMode: 'rotation',
+      rotation: { id: 'x', sequence: ['d1', 'rest', 'd2', 'rest'], label: '', at: 0 },
+      queue: { ids: ['d1'], since: SINCE, startsOn: TODAY, label: '', rotationId: 'x' },
+    })
+    expect(effectiveRoutineIds(s, TODAY, TODAY)).toEqual(['d1', 'own'])
+    expect(effectiveRoutineIds(s, '2026-09-14', TODAY)).toEqual([])
+    // the day off before the next segment
+    const resting = { ...s, queue: { ...s.queue, startsOn: '2026-09-10' } }
+    expect(effectiveRoutineIds(resting, TODAY, TODAY)).toEqual(['own'])
+    // a planner's week keeps the rule it had
+    expect(effectiveRoutineIds({ ...resting, queue: { ...resting.queue, rotationId: undefined } }, TODAY, TODAY)).toEqual(['d2', 'own'])
+  })
+
+  it('without a queue the weekday plan answers as before', () => {
+    expect(effectiveRoutineIds(S({ queue: null, week: { 3: ['own'] } }), TODAY, TODAY)).toEqual(['own'])
+  })
+
+  // ---- pins: an override naming a queue session re-dates it (lib/queue.js pinState) ----
+  it('a session pinned to a later day is that day\'s, with the weekday\'s own routine riding along; today floats past it', () => {
+    const s = S({ dayPlan: { '2026-09-11': 'd1' }, week: { 5: ['own'] } })
+    expect(effectiveRoutineIds(s, '2026-09-11', TODAY)).toEqual(['d1', 'own'])
+    expect(effectiveRoutineIds(s, TODAY, TODAY)).toEqual(['d2'])
+    // Pinned to today: it is today's session, ahead of the floating order.
+    expect(effectiveRoutineIds(S({ dayPlan: { [TODAY]: 'd2' } }), TODAY, TODAY)).toEqual(['d2'])
+  })
+
+  it('a fulfilled pin reads as no override: the day goes back to the floating rule or the weekday', () => {
+    const s = S({ dayPlan: { '2026-09-11': 'd1' }, workouts: [done('d1')], week: { 5: ['own'] } })
+    expect(effectiveRoutineIds(s, '2026-09-11', TODAY)).toEqual(['own'])
+    expect(effectiveRoutineIds(s, TODAY, TODAY)).toEqual(['d2'])
+    // Done early on the pinned day itself: today's answer is the next floating session.
+    expect(effectiveRoutineIds(S({ dayPlan: { [TODAY]: 'd1' }, workouts: [done('d1')] }), TODAY, TODAY)).toEqual(['d2'])
+  })
+
+  it('a session the pass already did, planned again for a later week, is that day\'s session', () => {
+    // d1 done Tuesday 09-08; planned for Tuesday 09-15 and for today. Today shares Tuesday's week, so
+    // its pin is fulfilled; next week's is not, and that day trains d1 with its own routine beside it.
+    const s = S({ dayPlan: { '2026-09-15': 'd1' }, workouts: [done('d1')], week: { 2: ['own'] } })
+    expect(effectiveRoutineIds(s, '2026-09-15', TODAY)).toEqual(['d1', 'own'])
+    expect(effectiveRoutineIds(s, TODAY, TODAY)).toEqual(['d2'])
+    const last = S({ dayPlan: { [TODAY]: 'd1' }, workouts: [{ ...done('d1'), d: '2026-09-04', start: SINCE - 86400000 * 3 }], queue: { ids: ['d1', 'd2'], since: SINCE - 86400000 * 4, startsOn: '2026-09-03', label: 'US W1' } })
+    expect(effectiveRoutineIds(last, TODAY, TODAY)).toEqual(['d1'])
+  })
+
+  it('with every remaining session pinned to other days, today shows only your own routines — a coach pointer on the weekday stays hidden', () => {
+    const s = S({ dayPlan: { '2026-09-11': 'd1', '2026-09-12': 'd2' }, week: { 3: ['d2', 'own'] } })
+    expect(effectiveRoutineIds(s, TODAY, TODAY)).toEqual(['own'])
+    expect(effectiveRoutineIds(S({ dayPlan: { '2026-09-11': 'd1', '2026-09-12': 'd2' }, week: { 3: 'd1' } }), TODAY, TODAY)).toEqual([])
+  })
+
+  it('a pin is read as of the day asked about: a session logged for a later date has not fulfilled it yet', () => {
+    // The DONE RULE stops at today (queue.js). On Wednesday a D1 dated Thursday, started before
+    // the apply, has not happened, so Friday's pin still holds; asked on Friday, as the reminder
+    // builder asks each date, it is fulfilled and the next session floats in.
+    const thu = { ...done('d1'), d: '2026-09-10', start: SINCE - 1 }
+    const s = S({ dayPlan: { '2026-09-11': 'd1' }, workouts: [thu] })
+    expect(effectiveRoutineIds(s, '2026-09-11', TODAY)).toEqual(['d1'])
+    expect(effectiveRoutineIds(s, '2026-09-11', '2026-09-11')).toEqual(['d2'])
+  })
+
+  it('a plain routine override is still single-pick, and \'rest\' still wins over a pin', () => {
+    expect(effectiveRoutineIds(S({ dayPlan: { [TODAY]: 'own' }, week: { 3: ['own'] } }), TODAY, TODAY)).toEqual(['own'])
+    expect(effectiveRoutineIds(S({ dayPlan: { [TODAY]: 'rest', '2026-09-11': 'd1' } }), TODAY, TODAY)).toEqual([])
   })
 })
 
@@ -1398,5 +1756,144 @@ describe('per-side volume and legacy timed sets (QA round 2026-09-12)', () => {
     expect(setLabel('0001', { sec: 45, done: true })).toBe('0:45')
     expect(setLabel('0001', { min: 20, speed: 8, done: true })).toBe('20 min @ 8 km/h')
     expect(setLabel('0025', { w: 60, r: 10, done: true })).toBe('60×10')
+  })
+})
+
+describe('a rotation day and a fixed weekday day are one combined day', () => {
+  const routines = [{ id: 'a', name: 'A', ex: [] }, { id: 'core', name: 'Core', ex: [] }]
+  const TODAY = '2026-09-14'   // a Monday
+  const S = over => ({
+    routines, workouts: [], dayPlan: {}, week: { 1: ['core'] },
+    queue: { ids: ['a'], since: Date.parse('2026-09-13T08:00:00'), startsOn: '2026-09-13', label: 'My split', rotationId: 'r1' },
+    rotation: { id: 'r1', sequence: ['a'], label: 'My split' }, ...over,
+  })
+
+  it('the queue session comes first, the weekday routine rides along', () => {
+    expect(effectiveRoutineIds(S(), TODAY, TODAY)).toEqual(['a', 'core'])
+  })
+
+  it('a malformed queue falls back to the plain weekday plan', () => {
+    expect(effectiveRoutineIds(S({ queue: { ids: ['gone'], since: 1 } }), TODAY, TODAY)).toEqual(['core'])
+  })
+
+  it('a repeated queue id does not repeat the day', () => {
+    const dup = S({ queue: { ids: ['a', 'a'], since: Date.parse('2026-09-13T08:00:00'), startsOn: '2026-09-13', label: 'My split' } })
+    expect(effectiveRoutineIds(dup, TODAY, TODAY)).toEqual(['a', 'core'])
+  })
+})
+
+describe('switching a row between warm-up and work', () => {
+  it('makeWarmupAt gives the warm-up shape, keeps the numbers and the tick, and moves it in front of the work', () => {
+    const rows = [{ w: 40, r: 8, phase: 'warmup', warmup: true, done: true }, { w: 100, r: 5, done: true, at: 7 }, { w: 100, r: 5, done: false, type: 'dropset', drops: [{ w: 80, r: 4 }], rir: 2 }]
+    const plain = [...rows.slice(0, 2), { w: 100, r: 5, done: false, rir: 2 }]
+    const next = makeWarmupAt(plain, 2)
+    expect(next).toEqual([rows[0], { w: 100, r: 5, done: false, phase: 'warmup', warmup: true, edited: true }, rows[1]])
+    expect(makeWarmupAt(rows, 1)[1]).toEqual({ w: 100, r: 5, done: true, phase: 'warmup', warmup: true, edited: true, at: 7 })
+    expect(makeWarmupAt(rows, 0)).toBe(rows)
+  })
+
+  it('makeWarmupAt leaves drop and rest-pause rows as they are', () => {
+    const drop = [{ w: 60, r: 8, done: true }, { w: 100, r: 5, done: true, type: 'dropset', drops: [{ w: 80, r: 4 }] }]
+    expect(makeWarmupAt(drop, 1)).toBe(drop)
+    const rp = [{ w: 60, r: 8, done: true }, { w: 100, r: 12, done: true, type: 'restpause', clusters: [{ r: 4, rest: 15 }] }]
+    expect(makeWarmupAt(rp, 1)).toBe(rp)
+    const sideDrop = [{ w: 30, r: 6 }, { w: 30, r: 10, type: 'dropset', sides: { L: { w: 30, r: 5, type: 'dropset', drops: [{ w: 20, r: 4 }] }, R: { w: 30, r: 5 } } }]
+    expect(makeWarmupAt(sideDrop, 1)).toBe(sideDrop)
+    expect([canBeWarmup(drop[1]), canBeWarmup(rp[1]), canBeWarmup(sideDrop[1]), canBeWarmup(drop[0])]).toEqual([false, false, false, true])
+  })
+
+  // #575: the set menu of a per-side exercise had no "Make it a warm-up set".
+  it('a per-side set becomes a per-side warm-up, each side kept, and goes back with nothing lost', () => {
+    const side = { w: 30, r: 11, done: false, rir: 1, sides: { L: { w: 30, r: 5, done: true, rir: 2 }, R: { w: 32.5, r: 6, done: false, rir: 1 } } }
+    const rows = [{ w: 30, r: 10, done: true, sides: { L: { w: 30, r: 5, done: true }, R: { w: 30, r: 5, done: true } } }, side]
+    expect(canBeWarmup(side)).toBe(true)
+    const warm = makeWarmupAt(rows, 1)
+    expect(warm[0]).toEqual({ phase: 'warmup', warmup: true, edited: true, sides: { L: { w: 30, r: 5, done: true }, R: { w: 32.5, r: 6, done: false } }, r: 11, w: 32.5, done: false })
+    expect(warm[1]).toBe(rows[0])
+    const back = makeWorkAt(warm, 0)
+    expect(back[0]).toEqual({ sides: { L: { w: 30, r: 5, done: true }, R: { w: 32.5, r: 6, done: false } }, r: 11, w: 32.5, done: false })
+    expect(rows[1]).toEqual(side)   // the input is never written to
+  })
+
+  it('a warm-up made one is left out of the best weight and the work-set count', () => {
+    const e = { id: 'x', sets: makeWarmupAt([{ w: 60, r: 5, done: true }, { w: 120, r: 3, done: true }], 1) }
+    expect(bestWeightForEntry(e)).toBe(60)
+    expect(workSetsDone({ entries: [e] })).toBe(1)
+  })
+
+  it('makeWorkAt makes it the first work set', () => {
+    const rows = [{ w: 40, r: 8, phase: 'warmup', warmup: true }, { w: 60, r: 8, phase: 'warmup', warmup: true, done: true }, { w: 100, r: 5 }]
+    expect(makeWorkAt(rows, 0)).toEqual([rows[1], { w: 40, r: 8 }, rows[2]])
+    expect(makeWorkAt(rows, 2)).toBe(rows)
+  })
+})
+
+describe('timed per-side pairs come off as a pair', () => {
+  const pairs = n => Array.from({ length: n }, (_, k) => [{ sec: 30, side: 'L', k }, { sec: 30, side: 'R', k }]).flat()
+
+  it('removeLastSet pops the last L/R pair, so a later add keeps the pairs in step', () => {
+    const next = removeLastSet(pairs(3))
+    expect(next.map(r => r.side + r.k)).toEqual(['L0', 'R0', 'L1', 'R1'])
+    expect(removeLastSet(pairs(1))).toEqual(pairs(1))
+    expect(removeLastSet([{ w: 50, r: 5 }, { w: 50, r: 5 }])).toEqual([{ w: 50, r: 5 }])
+  })
+
+  it('removeRowAt takes a half out together with its partner', () => {
+    expect(removeRowAt(pairs(3), 2).map(r => r.side + r.k)).toEqual(['L0', 'R0', 'L2', 'R2'])
+    expect(removeRowAt(pairs(3), 3).map(r => r.side + r.k)).toEqual(['L0', 'R0', 'L2', 'R2'])
+    expect(setSpanAt([{ sec: 30, side: 'L' }, { sec: 30 }], 0)).toEqual([0, 1])
+  })
+})
+
+/* ---------- the weight unit written next to each weight (text export, workout PDF, report) ---------- */
+
+// "87.5×8 (kg)" left it open which number was the weight. With a unit, every weight reads on its
+// own: "87.5 kg × 8". Without one, a label reads exactly as it always did (the history screen).
+describe('setLabel — with a weight unit', () => {
+  const lifted = (w, r, extra = {}) => ({ w, r, done: true, ...extra })
+  const reps = { id: LIFT, mode: 'reps' }
+
+  it('writes the unit right after the weight, spaced from the reps', () => {
+    expect(setLabel(LIFT, lifted(87.5, 8), reps, undefined, 'kg')).toBe('87.5 kg × 8')
+    expect(setLabel(LIFT, lifted(60, 8), reps, undefined, 'lb')).toBe('60 lb × 8')
+    expect(setLabel(LIFT, lifted(0, 10), reps, undefined, 'kg')).toBe('0 kg × 10')
+  })
+
+  it('reads as before when no unit is given', () => {
+    expect(setLabel(LIFT, lifted(87.5, 8), reps)).toBe('87.5×8')
+    expect(setLabel(LIFT, lifted(87.5, 8), reps, undefined, '')).toBe('87.5×8')
+  })
+
+  it('keeps the effort and the failure mark behind the numbers', () => {
+    expect(setLabel(LIFT, lifted(60, 8, { rir: 2 }), reps, undefined, 'kg')).toBe('60 kg × 8 (RIR 2)')
+  })
+
+  it('gives every drop of a drop-set its own unit', () => {
+    const drop = lifted(100, 8, { type: 'dropset', drops: [{ w: 80, r: 6 }, { w: 60, r: 5 }] })
+    expect(setLabel(LIFT, drop, reps, undefined, 'kg')).toBe('100 kg × 8 ↘ 80 kg × 6 ↘ 60 kg × 5')
+  })
+
+  it('writes each side of a one-arm set with its unit', () => {
+    const s = setSideField(setSideField(makeSideSet({ w: 15, r: 16 }), 'R', 'r', 7), 'L', 'r', 8)
+    expect(setLabel(LIFT, s, { id: LIFT, side: true }, undefined, 'kg')).toBe('L 15 kg × 8 · R 15 kg × 7')
+  })
+
+  it('reads added bodyweight as "+10 kg × 12" and a bare bodyweight set as just the reps', () => {
+    expect(setLabel(BW, lifted(10, 12), { id: BW, mode: 'reps', bodyweight: true }, undefined, 'kg')).toBe('+10 kg × 12')
+    expect(setLabel(BW, lifted(0, 12), { id: BW, mode: 'reps', bodyweight: true }, undefined, 'kg')).toBe('12')
+  })
+
+  it('puts the unit after the weight of a timed set, and nothing on a bare hold', () => {
+    expect(setLabel(LIFT, { sec: 30, w: 20, done: true }, { id: LIFT, mode: 'time' }, undefined, 'kg')).toBe(`${fmtSec(30)} · 20 kg`)
+    expect(setLabel(LIFT, { sec: 45, done: true }, { id: LIFT, mode: 'time' }, undefined, 'kg')).toBe(fmtSec(45))
+  })
+
+  it('says what a dumbbell weight means, with the unit inside it', () => {
+    expect(setLabel('0289', lifted(20, 8), { id: '0289', mode: 'reps', dbLoad: 'each' }, undefined, 'kg')).toBe('20 kg each × 8')
+    expect(setLabel('0289', lifted(40, 8), { id: '0289', mode: 'reps', dbLoad: 'total' }, undefined, 'kg')).toBe('40 kg total × 8')
+  })
+
+  it('leaves cardio alone: minutes and a speed have their own units', () => {
+    expect(setLabel(CARDIO, { min: 20, speed: 10, done: true }, { id: CARDIO, mode: 'cardio' }, undefined, 'kg')).toBe('20 min @ 10 km/h')
   })
 })

@@ -57,8 +57,8 @@ vi.mock('../sheets.jsx', () => ({
   exercisePicker: vi.fn(),
   exConfigSheet: vi.fn(),
   exerciseDetailSheet: vi.fn(),
-  topWeightSheet: vi.fn(),
   finishWorkout: vi.fn(),
+  finishWorkoutSheet: vi.fn(),
   workoutCompleteSheet: vi.fn(),
   confirmSheet: vi.fn(),
   swapActiveWorkoutExercise: vi.fn(),
@@ -131,7 +131,7 @@ function stepperButton(exidx, setRow, col, direction) {
   expect(row).toBeTruthy()
   const cell = row.querySelectorAll('.stp')[col]
   expect(cell).toBeTruthy()
-  return cell.querySelector(`button[aria-label="${direction}"]`)
+  return cell.querySelector(`button[aria-label*=": ${direction}"]`)
 }
 
 async function tap(button) {

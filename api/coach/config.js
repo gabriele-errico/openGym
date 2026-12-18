@@ -27,6 +27,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { HTTP_PROVIDERS, baseUrlFor } from './core/providers.js';
+import { on as chatgptPlanOn } from './chatgpt-plan.js';
+import { MAX_OUTPUT_TOKENS } from './core/adapters/http.js';
+import { unprivilegedIds } from './adapters/spawn.js';
 
 const DATA = process.env.DATA_DIR || '/data';
 const FILE = path.join(DATA, 'coach.json');
@@ -42,6 +45,44 @@ const FILE = path.join(DATA, 'coach.json');
  * quietly wrong about what they capture. */
 export const CREDENTIAL_HOME = process.env.COACH_CREDENTIAL_DIR || '/coach-auth';
 export const COACH_DISABLED = /^(1|true|yes|on)$/i.test(process.env.COACH_DISABLED || '');
+
+function chownEntry(entry, ids, depth = 0) {
+  if (depth > 4) return;
+  let st;
+  try { st = fs.lstatSync(entry); } catch { return; }
+  if (st.isSymbolicLink()) return;
+  if (st.isDirectory()) {
+    // chmod before chown while this process still owns a Docker-created dir (even without CAP_FOWNER).
+    try { fs.chmodSync(entry, 0o700); } catch { /* host uid owned it and CAP_FOWNER is absent */ }
+    fs.chownSync(entry, ids.uid, ids.gid);
+    try { fs.chmodSync(entry, 0o700); } catch { /* host filesystem may refuse chmod */ }
+    for (const name of fs.readdirSync(entry)) chownEntry(path.join(entry, name), ids, depth + 1);
+  } else if (st.isFile()) {
+    fs.chownSync(entry, ids.uid, ids.gid);
+  }
+}
+
+/**
+ * Give the unprivileged `coach` user ownership and private (0700) mode on CREDENTIAL_HOME.
+ * Compose bind-mounts `./coach-auth:/coach-auth`, where Docker creates a missing host directory as
+ * root:root 0755 and masks the image's permissions; Codex jobs drop to `coach` and fail with EACCES
+ * otherwise. No-op when not running as root or when the target does not exist.
+ */
+export function ensureCredentialHome(ids = unprivilegedIds(), dir = CREDENTIAL_HOME, { create = !!process.env.COACH_CREDENTIAL_DIR } = {}) {
+  if (!ids || !dir) return false;
+  try {
+    let st;
+    try { st = fs.lstatSync(dir); }
+    catch (e) {
+      if (e.code !== 'ENOENT' || !create) return false;
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      st = fs.lstatSync(dir);
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) return false;
+    chownEntry(dir, ids);
+    return true;
+  } catch { return false; }
+}
 
 // Providers this build can drive. `runtime` is what the adapter runs. Adding one is an adapter
 // file plus a row here — nothing else in the codebase branches on provider identity. The real
@@ -67,7 +108,13 @@ export const PROVIDERS = {
   // The plain-HTTPS providers — Anthropic, OpenAI, Gemini and any OpenAI-compatible endpoint.
   // Described once in core/providers.js so the phone's picker and this table cannot disagree.
   // They spawn nothing and need no runtime in the image: the default api image runs them.
-  ...HTTP_PROVIDERS
+  ...HTTP_PROVIDERS,
+  // A ChatGPT Plus or Pro plan through Sign in with ChatGPT (chatgpt-plan.js), a preview behind
+  // COACH_CHATGPT_PLAN=on. A personal credential like the setup token: it binds to the first
+  // profile that spends it, and nobody else's jobs run on that person's plan.
+  ...(chatgptPlanOn() ? {
+    chatgpt: { label: 'ChatGPT plan (preview)', runtime: 'HTTPS', apiKeyEnv: null, oauthEnv: 'CHATGPT_ACCESS_TOKEN', signIn: 'chatgpt', defaultModel: null }
+  } : {})
 };
 
 const DEFAULTS = {
@@ -85,16 +132,27 @@ const DEFAULTS = {
   // Anonymous medians across profiles that opt in ("compare with others"). Off by default: it
   // is the one feature where one person's numbers feed into what another person sees.
   community: false,
+  // Web research (coach-146): the provider's own search tool for chat questions. Off until the
+  // owner allows it, since searches cost extra on most providers; each person then opts in too.
+  web: false,
   // How long a chat/refine message or review note can be. Was a bare 1000 literal in three
   // different files (routes.js, jobs.js, payload.js) before this was configurable — see issue
   // #267. The admin route clamps a write to [MAX_MESSAGE_LEN_FLOOR, MAX_MESSAGE_LEN_CEILING];
   // payload.js's own MAX_NOTE_CHARS ceiling has to stay at or above the latter, or a raised
   // limit here would still get clipped back down at build().
   maxMessageLen: 1000,
+  // The ceiling on one provider answer. A reasoning model — a DeepSeek V3/R1-class endpoint, or
+  // a "thinking" Gemini/OpenAI model — counts its hidden reasoning against this, so a plan can be
+  // cut off at the old 16000 constant even though the plan itself is short (one report spent
+  // ~12k of the 16k thinking). The admin route clamps a write to [floor, ceiling]; the adapter's
+  // own MAX_OUTPUT_TOKENS is the fallback for callers that configure nothing (the phone, warmup).
+  maxOutputTokens: MAX_OUTPUT_TOKENS,
   log: []
 };
 export const MAX_MESSAGE_LEN_FLOOR = 200;
 export const MAX_MESSAGE_LEN_CEILING = 4000;
+export const MAX_OUTPUT_TOKENS_FLOOR = 1024;
+export const MAX_OUTPUT_TOKENS_CEILING = 65536;
 const PER_PROVIDER = ['auth', 'models', 'providerOptions', 'boundUid'];
 const isPlainObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
 const LOG_MAX = 100;
@@ -220,7 +278,7 @@ export function clearProfileAuth(uid) {
 /* ---------- which credential pays for this job ---------- */
 
 export const SHARED_ACCOUNT_REFUSAL =
-  'This instance is configured with a single shared account — ask your admin to enable per-profile sign-in.';
+  'This instance is configured with a single shared account. Ask your admin to enable per-profile sign-in.';
 
 /**
  * Resolve the credential for one profile, or say why there isn't one. Never throws and never
@@ -318,7 +376,7 @@ export function isConnected() {
 export function publicConfig() {
   if (!isEnabled() || !isConnected()) return null;
   const cfg = load();
-  return { enabled: true, provider: cfg.provider, providerLabel: providerMeta(cfg).label, authMode: cfg.authMode, community: !!cfg.community };
+  return { enabled: true, provider: cfg.provider, providerLabel: providerMeta(cfg).label, authMode: cfg.authMode, community: !!cfg.community, web: !!cfg.web && !!providerMeta(cfg).web, ...(typeof cfg.routinesUrl === 'string' ? { routinesUrl: cfg.routinesUrl } : {}) };
 }
 
 /**

@@ -36,24 +36,47 @@ export const withTimeout = (promise, ms = NATIVE_TIMEOUT_MS) => new Promise((res
   promise.then(v => { clearTimeout(tm); resolve(v) }, e => { clearTimeout(tm); reject(e) })
 })
 
-export async function getApiKey() {
+// Any small secret under a key of its own, with the same fallbacks: lib/cf-access.js keeps the
+// Cloudflare Access service token here, beside the Coach's API key.
+export async function secureGet(key) {
   const { store: p } = await plugin()
   if (p) {
-    try { const v = await withTimeout(p.get(KEY)); return typeof v === 'string' && v ? v : null } catch { /* fall through */ }
+    try { const v = await withTimeout(p.get(key)); return typeof v === 'string' && v ? v : null } catch { /* fall through */ }
   }
-  return memory.get(KEY) || null
+  return memory.get(key) || null
 }
-export async function setApiKey(value) {
+// The same read, except that a platform store which is there and fails (a timeout, the iOS
+// Keychain refusing a whenUnlocked item while the phone is locked and the app was started in the
+// background) throws instead of answering "nothing saved". A caller that would otherwise forget a
+// secret it holds (lib/cf-access.js, #1529) can tell the two apart.
+export class SecureReadError extends Error {}
+export async function secureRead(key) {
+  const { store: p } = await plugin()
+  if (!p) return memory.get(key) || null
+  try { const v = await withTimeout(p.get(key)); if (typeof v === 'string' && v) return v } catch (e) {
+    if (memory.has(key)) return memory.get(key)
+    throw new SecureReadError((e && e.message) || 'secure storage unreadable')
+  }
+  return memory.get(key) || null
+}
+// iOS only, ignored elsewhere: the Keychain's accessibility for an item. AFTER_FIRST_UNLOCK can be
+// read while the phone is locked, once it has been unlocked since the restart.
+export const AFTER_FIRST_UNLOCK = 2
+export async function secureSet(key, value, { access } = {}) {
   const v = String(value || '').trim()
-  if (!v) return clearApiKey()
+  if (!v) return secureRemove(key)
   const { store: p } = await plugin()
   if (p) {
-    try { await withTimeout(p.set(KEY, v)); memory.delete(KEY); return } catch { /* fall through */ }
+    try { await withTimeout(access != null ? p.set(key, v, false, undefined, access) : p.set(key, v)); memory.delete(key); return } catch { /* fall through */ }
   }
-  memory.set(KEY, v)
+  memory.set(key, v)
 }
-export async function clearApiKey() {
+export async function secureRemove(key) {
   const { store: p } = await plugin()
-  if (p) { try { await withTimeout(p.remove(KEY)) } catch { /* nothing to clear */ } }
-  memory.delete(KEY)
+  if (p) { try { await withTimeout(p.remove(key)) } catch { /* nothing to clear */ } }
+  memory.delete(key)
 }
+
+export const getApiKey = () => secureGet(KEY)
+export const setApiKey = value => secureSet(KEY, value)
+export const clearApiKey = () => secureRemove(KEY)
