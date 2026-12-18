@@ -91,7 +91,8 @@ if (-not (Test-Path $EnvFile)) {
   $pw = -join (1..32 | ForEach-Object { $chars | Get-Random })
   Set-EnvValue $EnvFile 'POSTGRES_PASSWORD' $pw
   Set-EnvValue $EnvFile 'APP_URL' $Url
-  Set-EnvValue $EnvFile 'OPENGYM_URL' $GymUrl
+  # Seen from inside the app container: localhost there is the container itself.
+  Set-EnvValue $EnvFile 'OPENGYM_URL' 'http://host.docker.internal:8080'
   Set-EnvValue $EnvFile 'INTEGRATION_ORIGINS' $GymUrl
 }
 # Keep a copy of this script next to openNutrition for the desktop shortcut
