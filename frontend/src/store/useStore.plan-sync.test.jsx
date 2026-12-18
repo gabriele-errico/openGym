@@ -17,12 +17,12 @@ vi.mock('./useUI.js', () => ({ useUI: { getState: () => ({ toast }) } }))
 import { api } from '../lib/api.js'
 import { DEF, useStore } from './useStore.js'
 import { buildCombinedEntries } from '../lib/session-merge.js'
-import { buildCompletedWorkout } from '../lib/finish-workout.js'
+import { buildCompletedWorkout } from '../lib/finish-workout.ts'
 import { convertWeight } from '../lib/units.js'
-import { isWarmupRow } from '../lib/workout-model.js'
+import { isWarmupRow } from '../lib/workout-model.ts'
 
 const BENCH = '0025'   // barbell bench press — loaded, 2.5 kg step
-const PLAN_CHANGED = 'Plan changed — starting from your new target.'
+const PLAN_CHANGED = 'Plan changed, so starting from your new target.'
 const clone = value => JSON.parse(JSON.stringify(value))
 const work = e => e.sets.filter(s => !isWarmupRow(s))
 const rows = e => work(e).map(s => [s.w, s.r])

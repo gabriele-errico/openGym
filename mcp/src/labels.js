@@ -1,9 +1,10 @@
 // Formatting glue between lib helpers (which speak {0}/{1} templates) and the JSON returned
 // to the LLM.
-import { MUSCLE_NAME, MUSCLES } from '../../frontend/src/lib/muscles.js'
-import { modeOf, fmtSec, setLabel } from '../../frontend/src/lib/history.js'
-import { POLICY_NAME } from '../../frontend/src/lib/progression.js'
-import { fmtDate, fmtNum, fmtDur } from '../../frontend/src/lib/format.js'
+import { MUSCLE_NAME, MUSCLES } from '../../frontend/src/lib/muscles.ts'
+import { exLine, setLabel } from '../../frontend/src/lib/history.ts'
+import { POLICY_NAME } from '../../frontend/src/lib/progression.ts'
+import { fmtDate, fmtDur } from '../../frontend/src/lib/format.ts'
+import { t } from './i18n.js'
 
 // Apply {0},{1},… substitutions to the template strings the lib returns.
 export function fmt(template, args) {
@@ -12,26 +13,14 @@ export function fmt(template, args) {
   return v
 }
 
-export { setLabel }
-
-export function exLine(cfg, unit) {
-  const mode = modeOf(cfg)
-  const n = cfg.sets || 1
-  const load = cfg.weight ? ' · ' + fmtNum(cfg.weight) + ' ' + unit : ''
-  if (mode === 'cardio') return `${n} × ${cfg.min || 20} min @ ${fmtNum(cfg.speed || 8)} km/h`
-  if (mode === 'time') return `${n} × ${fmtSec(cfg.sec || 45)}${load}`
-  // A double-progression range is stored as its top (`reps`) and bottom (`repsMin`); it reads
-  // as the range, the way the app's routine editor shows it ("3 × 8–12").
-  const reps = cfg.repsMin > 0 && cfg.repsMin < cfg.reps ? `${cfg.repsMin}–${cfg.reps}` : `${cfg.reps}`
-  return `${n} × ${reps}${load}`
-}
+export { exLine, setLabel }
 
 export function muscleName(slug) {
-  return MUSCLE_NAME[slug] || slug
+  return t('muscle_names')[slug] || MUSCLE_NAME[slug] || slug
 }
 
 export function policyName(policy) {
-  return POLICY_NAME[policy] || policy
+  return t('policy_names')[policy] || POLICY_NAME[policy] || policy
 }
 
 export function friendlyDate(iso) {

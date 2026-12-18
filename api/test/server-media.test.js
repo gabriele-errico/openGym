@@ -13,7 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { boundPort } from './helpers.mjs';
+import { assertMode, boundPort } from './helpers.mjs';
 import * as M from './media-samples.mjs';
 
 const API = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -287,7 +287,7 @@ test('the hourly budget answers 429 with Retry-After, and is recorded once', asy
     assert.equal(r.status, 429);
     const retry = +r.headers.get('retry-after');
     assert.ok(retry > 3000 && retry <= 3600, `retry-after ${retry}`);
-    assert.deepEqual(await r.json(), { error: 'too many uploads — try again later', code: 'locked', retryAfter: retry });
+    assert.deepEqual(await r.json(), { error: 'too many uploads, try again later', code: 'locked', retryAfter: retry });
   }
   assert.equal((await h.put(M.jpeg(), { uid: U2 })).status, 201, 'per profile, not per instance');
   const audit = fs.readFileSync(path.join(h.dataDir, 'audit.log'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
@@ -305,7 +305,7 @@ test('a third upload while two are in flight is refused as busy', async t => {
   const r = await h.put(M.jpeg());
   assert.equal(r.status, 429);
   assert.equal(r.headers.get('retry-after'), '5');
-  assert.deepEqual(await r.json(), { error: 'too many uploads at once — try again in a moment', code: 'busy', retryAfter: 5 });
+  assert.deepEqual(await r.json(), { error: 'too many uploads at once, try again in a moment', code: 'busy', retryAfter: 5 });
   a.req.destroy(); b.req.destroy();
   await sleep(150);
   assert.equal((await h.put(M.jpeg())).status, 201, 'the slots come back when the two go away');
@@ -385,6 +385,9 @@ test('PUT /api/data still answers 200 when the media bookkeeping fails', async t
   const r = await h.pushState(refState());
   assert.equal(r.status, 200);
   assert.equal((await r.json()).ok, true);
+  // The line goes to stderr before the reply, but the test hears the two on separate pipes: on a
+  // busy machine the reply can be read first.
+  for (let i = 0; i < 100 && !/media noteState/.test(h.log); i++) await new Promise(res => setTimeout(res, 20));
   assert.match(h.log, /media noteState/);
   const saved = JSON.parse(fs.readFileSync(path.join(h.dataDir, `state-${U1}.json`), 'utf8'));
   assert.equal(saved._rev, 1, 'the state itself was saved');
@@ -393,14 +396,13 @@ test('PUT /api/data still answers 200 when the media bookkeeping fails', async t
 test('folders are 0700 and files 0600, and an admin deleting the profile removes its folder', async t => {
   const h = await start(t);
   const a = M.jpeg();
-  await h.put(a);
-  await h.put(M.jpeg(), { uid: U2 });
-  const mode = p => fs.statSync(p).mode & 0o777;
-  assert.equal(mode(h.uploads), 0o700);
-  assert.equal(mode(path.join(h.uploads, U1)), 0o700);
-  assert.equal(mode(path.join(h.uploads, U1, '.tmp')), 0o700);
-  assert.equal(mode(path.join(h.uploads, U1, `${M.sha(a)}.jpg`)), 0o600);
-  assert.equal(mode(path.join(h.uploads, U1, '.gc.json')), 0o600);
+  assert.equal((await h.put(a)).status, 201);
+  assert.equal((await h.put(M.jpeg(), { uid: U2 })).status, 201);
+  assertMode(t, h.uploads, 0o700);
+  assertMode(t, path.join(h.uploads, U1), 0o700);
+  assertMode(t, path.join(h.uploads, U1, '.tmp'), 0o700);
+  assertMode(t, path.join(h.uploads, U1, `${M.sha(a)}.jpg`), 0o600);
+  assertMode(t, path.join(h.uploads, U1, '.gc.json'), 0o600);
 
   const del = await fetch(`${h.api}/api/admin/user/delete`, { method: 'POST', headers: { ...cookie(ADMIN), 'Content-Type': 'application/json' }, body: JSON.stringify({ id: U1 }) });
   assert.equal(del.status, 200);
@@ -411,7 +413,7 @@ test('folders are 0700 and files 0600, and an admin deleting the profile removes
 test('/api/config carries the caps; MEDIA_UPLOADS=0 takes the block and every route away', async t => {
   const on = await start(t, { MEDIA_QUOTA_MB: '100', MEDIA_VIDEO_MAX_SEC: '30' });
   const cfg = await (await fetch(`${on.api}/api/config`)).json();
-  assert.deepEqual(cfg.media, { imageMB: 2, gifMB: 8, videoMB: 40, videoSec: 30, quotaMB: 100, workouts: true });   // `workouts`: a logged workout may carry them too
+  assert.deepEqual(cfg.media, { imageMB: 2, gifMB: 8, videoMB: 100, videoSec: 30, audioMB: 2, quotaMB: 100, workouts: true, days: true, sets: true, sounds: true, avatar: true, builtin: true });   // `builtin`: your own media on a built-in exercise (v1.4.5); `workouts`: a logged workout may carry them too; `days`: a photo filed under a day (#557); `sets`: a set's own form video
 
   const off = await start(t, { MEDIA_UPLOADS: '0' });
   const cfgOff = await (await fetch(`${off.api}/api/config`)).json();
@@ -472,4 +474,28 @@ test('server.js gives a slow upload half an hour, not node\'s default five minut
   assert.ok(ms >= 30 * 60000, `requestTimeout is ${ms} ms`);
   const hm = /^server\.headersTimeout\s*=\s*([\d_\s*]+);/m.exec(src);
   assert.ok(!hm || hm[1].split('*').reduce((a, x) => a * Number(x.replace(/[_\s]/g, '')), 1) <= 60000, 'headers still have to arrive within a minute');
+});
+
+// GHSA-699c-6p5r-q574: a sync started under one account and still sending after the browser
+// signed in as another (a second tab) must not store into the new account's folder.
+test('an upload or a missing-check meant for another account is refused with 409', async t => {
+  const h = await start(t);
+  const bytes = M.jpeg(2000);
+  const meant = { ...cookie(U2), 'X-OpenGym-Account': U1 };
+  const up = await h.put(bytes, { headers: meant });
+  assert.equal(up.status, 409);
+  assert.equal((await up.json()).code, 'account-mismatch');
+  assert.deepEqual(h.files(U2), []);
+  assert.deepEqual(h.files(U1), []);
+  const miss = await fetch(`${h.api}/api/media/missing`, { method: 'POST', headers: { ...meant, 'Content-Type': 'application/json' }, body: JSON.stringify({ hashes: [M.sha(bytes)] }) });
+  assert.equal(miss.status, 409);
+  // The right account, and an older app without the header, still upload.
+  assert.equal((await h.put(bytes, { headers: { ...cookie(U2), 'X-OpenGym-Account': U2 } })).status, 201);
+  assert.equal((await h.put(M.jpeg(2100), { uid: U1 })).status, 201);
+});
+
+test('the account header is allowed across origins, for a paired phone', async t => {
+  const h = await start(t);
+  const r = await fetch(`${h.api}/api/media/missing`, { method: 'OPTIONS', headers: { Origin: 'capacitor://localhost', 'Access-Control-Request-Method': 'POST', 'Access-Control-Request-Headers': 'x-opengym-account' } });
+  assert.match(r.headers.get('access-control-allow-headers') || '', /X-OpenGym-Account/);
 });

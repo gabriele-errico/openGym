@@ -249,7 +249,7 @@ describe('rest readiness and optional timed-set overtime', () => {
     const done = vi.fn()
     useUI.getState().startWork(1, 'Hold', done)
     vi.advanceTimersByTime(901000)
-    expect(done).toHaveBeenCalledExactlyOnceWith(901, { chimed: false })
+    expect(done).toHaveBeenCalledExactlyOnceWith(901, expect.objectContaining({ chimed: false }))
     expect(useUI.getState().work).toBeNull()
   })
 
@@ -266,3 +266,74 @@ describe('rest readiness and optional timed-set overtime', () => {
     expect(replacement).not.toHaveBeenCalled()
   })
 })
+
+describe('addRest adjustments', () => {
+  beforeEach(() => { vi.useFakeTimers(); useUI.setState({ timer: null }) })
+  afterEach(() => { useUI.getState().stopRest(); vi.useRealTimers() })
+
+  it('reduces left without shrinking total so progress bar reflects the decrement', () => {
+    useUI.getState().startRest(60)
+    expect(useUI.getState().timer.left).toBe(60)
+    expect(useUI.getState().timer.total).toBe(60)
+
+    useUI.getState().addRest(-15)
+    expect(useUI.getState().timer.left).toBe(45)
+    expect(useUI.getState().timer.total).toBe(60)
+  })
+
+  it('stops timer if subtraction reaches zero or below', () => {
+    useUI.getState().startRest(15)
+    useUI.getState().addRest(-15)
+    expect(useUI.getState().timer).toBe(null)
+  })
+
+  it('increases left and keeps total if still within initial total', () => {
+    useUI.getState().startRest(60)
+    useUI.getState().addRest(-15) // left: 45, total: 60
+    useUI.getState().addRest(10)  // left: 55, total: 60
+    expect(useUI.getState().timer.left).toBe(55)
+    expect(useUI.getState().timer.total).toBe(60)
+  })
+
+  it('expands total if time added exceeds the initial total', () => {
+    useUI.getState().startRest(60)
+    useUI.getState().addRest(15)
+    expect(useUI.getState().timer.left).toBe(75)
+    expect(useUI.getState().timer.total).toBe(75)
+  })
+})
+
+describe('clearing the active workout stops running timers', () => {
+  let original
+  beforeEach(() => {
+    vi.useFakeTimers()
+    original = useStore.getState().S
+    useStore.setState({ S: { ...original, active: { id: 'a', entries: [] } } })
+    useUI.setState({ timer: null, work: null, countIn: null })
+  })
+  afterEach(() => {
+    useUI.getState().stopRest()
+    useUI.getState().stopWork()
+    useUI.getState().stopCountIn()
+    useStore.setState({ S: original })
+    vi.useRealTimers()
+  })
+
+  it('stops a running rest timer immediately when S.active becomes null', () => {
+    useUI.getState().startRest(60, 0)
+    expect(useUI.getState().timer).not.toBeNull()
+    useStore.setState({ S: { ...useStore.getState().S, active: null } })
+    expect(useUI.getState().timer).toBeNull()
+  })
+
+  it('stops a running hold timer without calling its done callback when S.active becomes null', () => {
+    const done = vi.fn()
+    useUI.getState().startWork(30, 'Plank', done)
+    vi.advanceTimersByTime(5000)
+    useStore.setState({ S: { ...useStore.getState().S, active: null } })
+    expect(useUI.getState().work).toBeNull()
+    vi.advanceTimersByTime(30_000)
+    expect(done).not.toHaveBeenCalled()
+  })
+})
+

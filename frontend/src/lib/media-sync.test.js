@@ -6,7 +6,7 @@ import { sha256Hex } from './sha256.js'
 import { _resetMediaOwed, getMediaStatus } from './media-owed.js'
 import { jpeg, png } from './media-samples.test-util.js'
 import { installedApp, prefetchAllowed } from './media-prefetch.js'
-import { _setLangState } from './i18n-core.js'
+import { _setLangState } from './i18n-core.ts'
 
 const MB = 1024 * 1024
 const hex = c => c.repeat(64)
@@ -135,6 +135,23 @@ describe('syncMedia', () => {
     clock += 11 * 60000
     await sync.syncMedia()
     expect(api).toHaveBeenCalledTimes(2)
+  })
+
+  it('files that come back after nothing referred to them (reset, then a backup import) go up at once', async () => {
+    const S = { customEx: [{ id: 'a', media: refOf(hex('a')) }] }
+    await put(hex('a'))
+    const store = appStore({ S })
+    const sync = make(store)
+    await sync.syncMedia()
+    expect(api).toHaveBeenCalledTimes(1)
+    store.setState({ S: { customEx: [] } })
+    await sync.syncMedia()
+    clock += 60000
+    store.setState({ S })
+    await put(hex('a'))
+    await sync.syncMedia()
+    expect(api).toHaveBeenCalledTimes(2)
+    expect(apiUpload).toHaveBeenCalledTimes(2)
   })
 
   it('a 429 is honoured for as long as it says', async () => {

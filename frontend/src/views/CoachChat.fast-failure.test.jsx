@@ -3,6 +3,7 @@ import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import CoachChat from './CoachChat.jsx'
+import { CONSENT_VERSION } from '../lib/coach.js'   // the consent a fixture grants is the current one, whatever its number
 import { requestPlan, settleAwaited } from '../lib/coach-api.js'
 
 // A run that fails before the first status poll. A provider that refuses the connection fails
@@ -41,7 +42,7 @@ vi.mock('../lib/api.js', () => ({
   api: vi.fn(async (path, opts) => {
     const srv = mocks.server
     if (path === '/api/coach/status') {
-      const snap = { job: null, pending: null, cap: { used: srv.used, limit: 10 }, last: srv.last, maxMessageLen: 1000 }
+      const snap = { job: null, pending: srv.pending || null, cap: { used: srv.used, limit: 10 }, last: srv.last, maxMessageLen: 1000 }
       if (mocks.statusGate) { const gate = mocks.statusGate; mocks.statusGate = null; await gate }
       return snap
     }
@@ -55,7 +56,7 @@ vi.mock('../lib/api.js', () => ({
   }),
 }))
 
-const FAILED = 'The Coach couldn’t run — the instance owner needs to check its setup.'
+const FAILED = 'The Coach couldn’t run. The instance owner needs to check its setup.'
 let root, container
 
 function installDom() {
@@ -81,7 +82,7 @@ const state = routines => ({
   unit: 'kg', lang: 'en', customEx: [], workouts: [{ id: 'w1', name: 'Push Day', d: '2026-09-01', entries: [] }], bodyweight: [], exWeights: {},
   dayPlan: {}, routines, week: {},
   coach: {
-    consent: { agreedAt: '2026-07-01T00:00:00Z', version: 1 },
+    consent: { agreedAt: '2026-07-01T00:00:00Z', version: CONSENT_VERSION },
     profile: { goal: 'muscle', experience: 'new', daysPerWeek: 3, sessionMin: 60, preferredDays: [1, 3, 5], equipment: [] },
     log: [], snapshots: [], chat: [{ id: 'c1', role: 'user', kind: 'intake', at: 1 }], timings: []
   },
@@ -94,7 +95,7 @@ beforeEach(() => {
   settleAwaited()
   mocks.statusGate = null
   // An earlier run that failed the same way: already answered, and must not be answered again.
-  mocks.server = { n: 0, used: 4, last: { id: 'old', kind: 'review', outcome: 'failed', errorClass: 'provider', at: 1 } }
+  mocks.server = { n: 0, used: 4, pending: null, last: { id: 'old', kind: 'review', outcome: 'failed', errorClass: 'provider', at: 1 } }
 })
 afterEach(async () => {
   if (root) { await act(async () => { root.unmount() }); root = null }
@@ -155,5 +156,28 @@ describe('a Coach run that fails before the first poll', () => {
     expect(container.querySelector('.composer-cap').textContent).toBe('5 of 10 Coach runs used today')
     expect(replies()).toHaveLength(1)
     expect(replies()[0]).toMatchObject({ kind: 'error', text: FAILED })
+  })
+
+  it('a plan refinement that fails while an earlier plan card is still pending posts the error reply', async () => {
+    mocks.S = state([routine])
+    mocks.server.pending = {
+      id: 'p1', kind: 'create',
+      bundle: {
+        opengym_plan: 1, name: 'Coach plan', week: {},
+        routines: [{ id: 'x1', name: 'Full body A', ex: [{ id: '0001', sets: 3, reps: 10, mode: 'reps' }] }],
+        customEx: []
+      }
+    }
+    await mount()
+    expect(container.querySelector('.pcard')).toBeTruthy()
+    const ta = container.querySelector('.composer textarea')
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(ta.constructor.prototype, 'value').set.call(ta, 'Make it 4 days')
+      ta.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await click(container.querySelector('.composer .send'))
+    expect(mocks.S.coach.chat.at(-2)).toMatchObject({ role: 'user', kind: 'text', text: 'Make it 4 days' })
+    expect(mocks.S.coach.chat.at(-1)).toMatchObject({ role: 'coach', kind: 'error', text: FAILED })
+    expect(container.querySelector('.pcard')).toBeTruthy()
   })
 })
